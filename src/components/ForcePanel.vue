@@ -146,9 +146,13 @@ const n = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '—');
         </div>
         <div v-if="!contacts.length" class="fp-empty-sub">无接触（空中）：不显示支持力与接触摩擦力。</div>
         <div v-for="l in links" :key="l.id" class="contact-row">
-          <span>{{ l.type === 'spring' ? '弹簧' : '绳 / 杆' }}</span>
-          <span>Δx {{ fmtSigned(l.extension, 3) }} m</span>
-          <span>F {{ fmtSigned(l.force) }} N</span>
+          <span>
+            {{ l.type === 'spring' ? '弹簧' : l.slack > 0.02 ? '绳（松弛）' : '绳 / 杆' }}
+          </span>
+          <span v-if="l.type === 'spring'">Δx {{ fmtSigned(l.extension, 3) }} m</span>
+          <span v-else>{{ l.slack > 0.02 ? `松弛 ${l.slack.toFixed(2)} m` : '绷紧' }}</span>
+          <span v-if="l.type === 'spring'">F {{ fmtSigned(l.force) }} N</span>
+          <span v-else>T {{ Math.abs(l.force).toFixed(2) }} N</span>
         </div>
       </div>
 
