@@ -1,0 +1,156 @@
+:root {
+  --bg: #fbfaf7;
+  --panel: #ffffff;
+  --panel-2: #f5f3ec;
+  --line: #e4e1d8;
+  --line-strong: #d3d1c7;
+  --text: #2c2c2a;
+  --text-2: #5f5e5a;
+  --text-3: #94918a;
+  --accent: #185fa5;
+  --accent-soft: #e6f1fb;
+  --warn: #b45309;
+  --radius: 8px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: var(--text);
+  font-size: 13px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.app-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 168px minmax(0, 1fr) 288px;
+  min-height: 0;
+}
+
+@media (max-width: 1100px) {
+  .app-body {
+    grid-template-columns: 140px minmax(0, 1fr) 250px;
+  }
+}
+
+.panel {
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.panel-title {
+  font-size: 11px;
+  color: var(--text-3);
+  letter-spacing: 0.04em;
+  padding: 10px 12px 6px;
+  user-select: none;
+}
+
+.btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 0.5px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: inherit;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.btn:hover {
+  color: var(--text);
+  border-color: var(--text-3);
+}
+
+.btn.primary {
+  background: var(--accent-soft);
+  border-color: #b5d4f4;
+  color: var(--accent);
+}
+
+.btn.on {
+  background: var(--text);
+  border-color: var(--text);
+  color: #fff;
+}
+
+.btn.icon {
+  padding: 0 8px;
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+}
+
+.field-row label {
+  flex: 1;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.field-row input[type='number'],
+.field-row input[type='text'],
+.field-row select {
+  width: 84px;
+  height: 24px;
+  font-size: 12px;
+  padding: 0 6px;
+  border: 0.5px solid var(--line);
+  border-radius: 5px;
+  background: #fff;
+  color: var(--text);
+  font-family: inherit;
+}
+
+.field-row input:focus,
+.field-row select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.unit {
+  color: var(--text-3);
+  font-size: 11px;
+  width: 22px;
+}
+
+.divider {
+  height: 0.5px;
+  background: var(--line);
+  margin: 8px 0;
+}
+
+.hint {
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.6;
+  padding: 4px 12px 10px;
+}

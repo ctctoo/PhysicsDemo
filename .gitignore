@@ -1,0 +1,9 @@
+# 依赖与构建产物
+node_modules/
+dist/
+.audit/
+*.tsbuildinfo
+
+# 编辑器 / 系统
+.DS_Store
+*.local
