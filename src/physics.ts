@@ -15,6 +15,7 @@ import {
   vlen,
   type AppliedForce,
   type ContactState,
+  type ImpactEvent,
   type LinkState,
   type PhysicsBody,
   type PhysicsSnapshot,
@@ -49,6 +50,8 @@ interface Link {
   /** 本步的形变量（m）与沿 a→b 的有符号力（N），供快照冻结 */
   extension: number;
   force: number;
+  /** 绳/杆的松弛量（m）：>0 表示没绷紧、张力为 0；弹簧恒为 0 */
+  slack: number;
 }
 
 interface RopeJointRef {
@@ -163,6 +166,12 @@ export class PhysicsEngine {
   private accelerations: Record<string, V2> = {};
   private lastForces: ForceResult = { forces: {}, contacts: [] };
   private currentDt = 1 / 240;
+  /** 本步发生的碰撞事件（step 开头清空，snapshot 带走） */
+  private impacts: ImpactEvent[] = [];
+  /** 自 build 起累计的步号，用于碰撞事件冷却与去重键 */
+  private stepIndex = 0;
+  /** 同一对接触的碰撞冷却（步号）：弹跳余波 6 步内不重复报 */
+  private impactCooldown = new Map<string, number>();
   private forcesSolved = false;
   /** 本步由 post-solve 报告过的接触；睡眠接触需要从 manifold 冲量补读 */
   private reportedContacts = new Set<any>();
@@ -195,6 +204,8 @@ export class PhysicsEngine {
     // post-solve 的 ContactImpulse 是本步累计冲量，除以 dt 即本步的约束力。
     world.on('post-solve', (contact: any, impulse: any) => {
       this.reportedContacts.add(contact);
+      const dbgN = (impulse.normalImpulses ?? []).reduce((a: number, b: number) => a + b, 0);
+      if (dbgN > 0.5) console.log('[psolve-debug]', 'pn=', dbgN.toFixed(3), 'step=', this.stepIndex);
       this.collectContact(contact, impulse.normalImpulses ?? [], impulse.tangentImpulses ?? []);
     });
 
@@ -261,6 +272,7 @@ export class PhysicsEngine {
         rigid: bool(e, 'rigid', false),
         extension: 0,
         force: 0,
+        slack: 0,
       };
 
       if (e.type === 'rope') {
@@ -268,8 +280,15 @@ export class PhysicsEngine {
           endA.body ?? world.createBody({ type: 'static', position: new Vec2(endA.fixed.x, endA.fixed.y) });
         const anchorB =
           endB.body ?? world.createBody({ type: 'static', position: new Vec2(endB.fixed.x, endB.fixed.y) });
-        const la = anchorA.getLocalPoint(new Vec2(endA.world.x, endA.world.y));
-        const lb = anchorB.getLocalPoint(new Vec2(endB.world.x, endB.world.y));
+        /**
+         * 物理锚点与弹簧统一取「质心」，而不是画面上吸附到的表面点。
+         * 绳摆的摆长 L 与课本 T = 2π√(L/g) 都以质心为参考；用表面点会让
+         * 实际摆长多出一个物体半径（周期偏短），而且关节在初始时刻就因为
+         * 「表面点距 > 质心距」而绷紧，逼着物体先被瞬移拉一下。
+         * 现在 end.world 与物理锚点是同一个质心点，画面、物理、受力箭头口径完全一致。
+         */
+        const la = endA.body ? new Vec2(0, 0) : anchorA.getLocalPoint(new Vec2(endA.fixed.x, endA.fixed.y));
+        const lb = endB.body ? new Vec2(0, 0) : anchorB.getLocalPoint(new Vec2(endB.fixed.x, endB.fixed.y));
 
         let joint: any;
         if (link.rigid) {
@@ -292,10 +311,14 @@ export class PhysicsEngine {
         // 绳 / 轻杆的张力来自关节约束求解器，步进后读 getReactionForce
         this.ropeJoints.push({ linkId: e.id, joint, bodyA: anchorA, bodyB: anchorB });
       } else {
-        const masses = [endA.body?.getMass?.() ?? 0, endB.body?.getMass?.() ?? 0].filter((m) => m > 0);
-        const mass = masses.length ? Math.min(...masses) : 1;
+        // 阻尼比 ζ 按 c = 2ζ√(k·m_eff) 换算，m_eff 必须是这一阶振型的有效质量：
+        // 两端都是刚体时取约化质量 m₁m₂/(m₁+m₂)，一端固定时取另一端质量。
+        // 旧实现取两端质量的较小值，两体质量相差大时阻尼会偏大 √2 倍以上。
+        const mA = endA.body?.getMass?.() ?? 0;
+        const mB = endB.body?.getMass?.() ?? 0;
+        const mEff = mA > 0 && mB > 0 ? (mA * mB) / (mA + mB) : Math.max(mA, mB, 1e-6);
         const damping = num(e, 'damping', 0);
-        link.c = damping * 2 * Math.sqrt(link.k * mass);
+        link.c = damping * 2 * Math.sqrt(link.k * mEff);
       }
 
       this.links.push(link);
@@ -333,17 +356,26 @@ export class PhysicsEngine {
     };
   }
 
+  /**
+   * 连接件端点 → 刚体时一律落在**质心**。
+   *
+   * 物理与画面用同一个点，口径统一：
+   *   - 弹簧：课本的 T = 2π√(m/k) 以质心为参考；画到表面会让线圈长度和 L0 差一个半径。
+   *   - 绳/轻杆：摆长 L 也是质心到悬点的距离。
+   *   - 线圈碰撞、力臂、受力箭头的作用点都跟着一致，不会出现「画面连在边上、力作用在中心」。
+   * 吸附判定仍按到表面的距离（findLinkBody），只是落点取质心。
+   */
   private resolveLinkEnd(scene: Scene, p: Vec2Model, excludeBody?: any): LinkEnd {
     const hit = this.findLinkBody(p, LINK_ATTACH_RADIUS, excludeBody);
     if (hit) {
-      const surf = this.bodySurfacePoint(hit.body, hit.id, p);
-      const local = hit.body.getLocalPoint(new Vec2(surf.x, surf.y));
+      const c = hit.body.getPosition();
+      const center = { x: c.x, y: c.y };
       return {
         body: hit.body,
         bodyId: hit.id,
-        local: { x: local.x, y: local.y },
-        fixed: surf,
-        world: surf,
+        local: { x: 0, y: 0 },
+        fixed: { ...center },
+        world: { ...center },
         kind: 'body',
       };
     }
@@ -377,7 +409,7 @@ export class PhysicsEngine {
     return best ? { body: best.body, id: best.id } : null;
   }
 
-  /** 画面上刚体的外接半径：让弹簧画到物体边缘而不是穿进中心 */
+  /** 刚体外接半径：吸附判定时把「端点到质心」折合成「端点到表面」的距离 */
   private visualRadius(id: string): number {
     const e = this.entityMap.get(id);
     if (e?.type === 'ball') return num(e, 'radius', 0.16);
@@ -385,34 +417,6 @@ export class PhysicsEngine {
       return Math.hypot(num(e, 'width', 0.45) / 2, num(e, 'height', 0.32) / 2);
     }
     return this.radiusMap.get(id) ?? 0.2;
-  }
-
-  /**
-   * 刚体表面上离 p 最近的那一点（连接件端点落点）。
-   * 方块用射线与矩形求交，端点正好落在边上而不是角外；
-   * 小球直接沿半径方向取点。
-   */
-  private bodySurfacePoint(body: any, id: string, p: Vec2Model): Vec2Model {
-    const e = this.entityMap.get(id);
-    const c = body.getPosition();
-
-    if (e?.type === 'block') {
-      const w = num(e, 'width', 0.45);
-      const h = num(e, 'height', 0.32);
-      const local = body.getLocalPoint(new Vec2(p.x, p.y));
-      const tx = Math.abs(local.x) > 1e-9 ? w / 2 / Math.abs(local.x) : Infinity;
-      const ty = Math.abs(local.y) > 1e-9 ? h / 2 / Math.abs(local.y) : Infinity;
-      const t = Math.min(tx, ty, 1);
-      const world = body.getWorldPoint(new Vec2(local.x * t, local.y * t));
-      return { x: world.x, y: world.y };
-    }
-
-    const r = this.visualRadius(id);
-    const dx = p.x - c.x;
-    const dy = p.y - c.y;
-    const d = Math.hypot(dx, dy);
-    if (d < 1e-9) return { x: c.x + r, y: c.y };
-    return { x: c.x + (dx / d) * r, y: c.y + (dy / d) * r };
   }
 
   private findSurfacePoint(scene: Scene, p: Vec2Model): Vec2Model | null {
@@ -453,13 +457,12 @@ export class PhysicsEngine {
         const other = end === link.a ? link.b : link.a;
         const hit = this.findLinkBody(end.fixed, LINK_CAPTURE_GAP, other.body);
         if (!hit) continue;
-        // 锚在物体表面而不是捕获点内部，线圈才会正好搭在物体边缘
-        const surf = this.bodySurfacePoint(hit.body, hit.id, end.fixed);
-        const local = hit.body.getLocalPoint(new Vec2(surf.x, surf.y));
+        // 与被吸附时的落点一致：挂到质心，画面和物理用同一个点
+        const c = hit.body.getPosition();
         end.body = hit.body;
         end.bodyId = hit.id;
-        end.local = { x: local.x, y: local.y };
-        end.world = { ...surf };
+        end.local = { x: 0, y: 0 };
+        end.world = { x: c.x, y: c.y };
         end.kind = 'body';
       }
     }
@@ -509,6 +512,22 @@ export class PhysicsEngine {
         if (vn < 0) {
           const e = 0.05;
           body.setLinearVelocity(new Vec2(v.x - (1 + e) * vn * nx, v.y - (1 + e) * vn * ny));
+          /**
+           * 线圈阻挡走的是位置/速度级修正，不经过接触求解器，
+           * 受力管线里原本完全看不到它——学生只会看到物体莫名被挡住。
+           * 这里把等效冲量 F = (1+e)·|vₙ|·m / Δt 登记成法向接触力，
+           * 让「被线圈挡住」这件事在受力分析里可解释。
+           */
+          const jn = (1 + e) * -vn * (body.getMass() ?? 0);
+          if (jn > 0 && Number.isFinite(jn) && this.currentDt > 0) {
+            const feq = jn / this.currentDt;
+            this.aggregator.add(id, 'normal', { x: nx * feq, y: ny * feq }, { x: p.x, y: p.y }, {
+              id: `coil:${link.id}:${id}`,
+              sourceId: link.id,
+              sourceLabel: this.entityMap.get(link.id)?.name ?? '弹簧',
+              label: '线圈阻挡',
+            });
+          }
         }
       }
     }
@@ -519,6 +538,23 @@ export class PhysicsEngine {
     this.captureLinkEnds();
     this.applySpringForces();
     this.collideSpringCoils();
+    this.measureRopeSlack();
+  }
+
+  /**
+   * 绳/轻杆的松弛量 = 自然长度 − 当前质心锚点距。
+   * 绳子只能拉不能推，锚点距小于自然长度时张力为 0，画面上就该是软的；
+   * 旧实现无论松弛与否都画成一条绷紧的直线，学生看到的是「绳在推物体」。
+   */
+  private measureRopeSlack(): void {
+    for (const link of this.links) {
+      if (link.type !== 'rope') continue;
+      const pa = this.linkAnchor(link.a);
+      const pb = this.linkAnchor(link.b);
+      const d = Math.hypot(pb.x - pa.x, pb.y - pa.y);
+      link.extension = d - link.L0;
+      link.slack = Math.max(0, -link.extension);
+    }
   }
 
   /**
@@ -1011,6 +1047,8 @@ export class PhysicsEngine {
   step(dt: number): void {
     if (!this.world) return;
     this.currentDt = dt;
+    this.stepIndex += 1;
+    this.impacts = [];
     this.forcesSolved = true;
     this.aggregator.begin(dt, this.gravity);
     this.reportedContacts.clear();
@@ -1030,9 +1068,13 @@ export class PhysicsEngine {
     this.afterGuide(dt);
     this.stepBeads(dt);        // 圆环解析约束 → 支持力
     this.addJointReactions(dt); // 绳 / 轻杆关节反力
+    // 积分完再同步一次连接件端点：否则快照里的端点还是步进前的质心，
+    // 与同一帧的刚体位置差一个步长（约 0.01 m），画面上是一帧滞后。
+    this.updateLinkWorlds();
 
     this.capture();
     this.lastForces = this.aggregator.result();
+    if (this.stepIndex % 60 === 0) console.log('[step-debug]', this.stepIndex, 'world=', !!this.world, 'bodies=', this.dynamicBodies.size);
 
     // 加速度取积分器前后速度差的实测值；合力 / m 另存一份用于教学对照
     this.accelerations = {};
@@ -1121,6 +1163,49 @@ export class PhysicsEngine {
 
     emit(idA, -1, tagB?.id ?? idB, nameOf(tagB, idB), idB ? 'body' : 'surface');
     emit(idB, 1, tagA?.id ?? idA, nameOf(tagA, idA), idA ? 'body' : 'surface');
+
+    // 碰撞事件：把法向冲量换算成该物体的速度变化，显著大于稳态支持力
+    //（g·dt ≈ 0.04 m/s）才算「撞了一下」。弹跳余波用 6 步冷却去重，
+    // 同一接触在 25 ms 内只报一次，避免连续小冲量刷屏。
+    const massA = idA ? this.massMap.get(idA) ?? 0 : 0;
+    const massB = idB ? this.massMap.get(idB) ?? 0 : 0;
+    const recordImpact = (
+      ownId: string | null,
+      mass: number,
+      sign: number,
+      otherId: string | null,
+      otherLabel: string,
+      kind: 'surface' | 'body'
+    ): void => {
+      if (!ownId || mass <= 0) return;
+      if (pn / mass <= 0.15) return;
+      console.log('[recordImpact]', ownId, 'dv=', (pn / mass).toFixed(2), 'step=', this.stepIndex);
+      const cooldownKey = `${pair}:${ownId}`;
+      const last = this.impactCooldown.get(cooldownKey) ?? -99;
+      if (this.stepIndex - last < 6) return;
+      this.impactCooldown.set(cooldownKey, this.stepIndex);
+
+      const body = this.dynamicBodies.get(ownId);
+      const prev = this.preVelocity.get(ownId) ?? { x: 0, y: 0 };
+      const now = body?.getLinearVelocity() ?? { x: 0, y: 0 };
+      const dir = vscale(n, sign);
+      this.impacts.push({
+        key: `${this.stepIndex}:${ownId}:${pair}`,
+        bodyId: ownId,
+        otherId,
+        otherLabel,
+        point: { ...point },
+        normal: dir,
+        impulse: pn,
+        mass,
+        speedBefore: prev.x * dir.x + prev.y * dir.y,
+        speedAfter: now.x * dir.x + now.y * dir.y,
+        energyDelta: 0.5 * mass * (now.x ** 2 + now.y ** 2 - prev.x ** 2 - prev.y ** 2),
+        kind,
+      });
+    };
+    recordImpact(idA, massA, -1, tagB?.id ?? idB, nameOf(tagB, idB), idB ? 'body' : 'surface');
+    recordImpact(idB, massB, 1, tagA?.id ?? idA, nameOf(tagA, idA), idA ? 'body' : 'surface');
   }
 
   /**
@@ -1260,6 +1345,7 @@ export class PhysicsEngine {
         restLength: link.L0,
         extension: link.extension,
         force: link.force,
+        slack: link.slack,
       };
     }
 
@@ -1271,6 +1357,7 @@ export class PhysicsEngine {
       bodies,
       forces: allForces,
       contacts: this.lastForces.contacts,
+      impacts: this.impacts,
       links,
       solved: this.forcesSolved,
     };
@@ -1324,6 +1411,9 @@ export class PhysicsEngine {
     this.lastRail.clear();
     this.preVelocity.clear();
     this.reportedContacts.clear();
+    this.impacts = [];
+    this.impactCooldown.clear();
+    this.stepIndex = 0;
     this.accelerations = {};
     this.lastForces = { forces: {}, contacts: [] };
     this.forcesSolved = false;

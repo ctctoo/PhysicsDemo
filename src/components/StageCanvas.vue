@@ -17,6 +17,7 @@ import {
   updateCoordDraft,
   commitCoordDraft,
   selectCoord,
+  markViewportDirty,
 } from '../store';
 import { drawCoordinateSystems, drawCoordDraft, hitCoordinate } from '../coordinate-layer';
 import type { CoordHandleKind } from '../coordinate-layer';
@@ -42,7 +43,8 @@ const canvasRef = ref<HTMLCanvasElement | null>(null);
 
 const cam = { scale: 50, ox: 28, oy: 480, w: 800, h: 520 };
 const base = { scale: 50, ox: 28, oy: 480 };
-const view = { zoom: 1, px: 0, py: 0 };
+/** 视口归属当前实验文档：切换标签时由 restoreRuntime 原地写回，绝不替换对象 */
+const view = state.viewport;
 let panning: { x: number; y: number; px: number; py: number } | null = null;
 
 const WORLD_W = 18;
@@ -64,6 +66,7 @@ function fitView(): void {
   view.px = 0;
   view.py = 0;
   applyView();
+  markViewportDirty();
 }
 
 type Drag =
@@ -396,14 +399,37 @@ function drawSpring(e: Entity) {
 function drawRope(e: Entity) {
   if (!ctx) return;
   const { a, b, aKind, bKind, aNear, bNear } = linkPoints(e);
+  const rigid = bool(e, 'rigid', false);
+  // 绳只能拉不能推：松弛时张力恒为 0，画成绷紧直线会让学生以为绳在推物体
+  const slack = state.frame?.links[e.id]?.slack ?? 0;
+  const loose = !rigid && slack > 0.02;
+  const X1 = sx(a.x);
+  const Y1 = sy(a.y);
+  const X2 = sx(b.x);
+  const Y2 = sy(b.y);
+
+  ctx.save();
+  ctx.globalAlpha = loose ? 0.4 : 1;
   ctx.strokeStyle = e.style.stroke;
-  ctx.lineWidth = 1.6;
-  ctx.setLineDash(bool(e, 'rigid', false) ? [] : [7, 4]);
+  ctx.lineWidth = loose ? 1.2 : 1.6;
+  ctx.setLineDash(rigid ? [] : loose ? [3, 6] : [7, 4]);
   ctx.beginPath();
-  ctx.moveTo(sx(a.x), sy(a.y));
-  ctx.lineTo(sx(b.x), sy(b.y));
+  ctx.moveTo(X1, Y1);
+  ctx.lineTo(X2, Y2);
   ctx.stroke();
   ctx.setLineDash([]);
+  if (loose) {
+    ctx.globalAlpha = 1;
+    ctx.font = '10px -apple-system, "PingFang SC", sans-serif';
+    ctx.fillStyle = '#A9A69E';
+    ctx.textAlign = 'center';
+    const label = `松弛 ${slack.toFixed(2)} m`;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.strokeText(label, (X1 + X2) / 2, (Y1 + Y2) / 2 - 5);
+    ctx.fillText(label, (X1 + X2) / 2, (Y1 + Y2) / 2 - 5);
+  }
+  ctx.restore();
 
   drawLinkEnd(a, aKind, e.style.stroke, aNear);
   drawLinkEnd(b, bKind, e.style.stroke, bNear);
@@ -585,6 +611,105 @@ function drawSelection() {
     (b.maxY - b.minY) * cam.scale + pad * 2
   );
   ctx.setLineDash([]);
+}
+
+/** 碰撞特效：扩散圆环 + 放射线 + 碰撞前后速度读数（0.5 s 渐隐） */
+interface ImpactPulse {
+  x: number;
+  y: number;
+  t0: number;
+  strength: number;
+  text: string;
+  dir: Vec2Model;
+}
+const impactPulses = new Map<string, ImpactPulse>();
+const bodyFlashes = new Map<string, number>();
+const IMPACT_DURATION = 0.5;
+const FLASH_DURATION = 0.2;
+
+function drawImpacts() {
+  if (!ctx) return;
+  const now = performance.now();
+  if (state.frame && (state.frame.impacts?.length ?? 0) > 0) {
+    console.log('[impact-debug]', state.frame.index, 'impacts:', state.frame.impacts.length, JSON.stringify(state.frame.impacts[0]));
+  }
+  for (const ev of state.frame?.impacts ?? []) {
+    if (impactPulses.has(ev.key)) continue;
+    const dv = Math.abs(ev.speedAfter - ev.speedBefore);
+    impactPulses.set(ev.key, {
+      x: ev.point.x,
+      y: ev.point.y,
+      t0: now,
+      strength: Math.min(1, dv / 5),
+      text: `碰撞 ${ev.speedBefore.toFixed(1)} → ${ev.speedAfter.toFixed(1)} m/s`,
+      dir: { x: ev.normal.x, y: ev.normal.y },
+    });
+    bodyFlashes.set(ev.bodyId, now);
+    if (impactPulses.size > 24) {
+      const oldest = impactPulses.keys().next().value;
+      if (oldest) impactPulses.delete(oldest);
+    }
+  }
+
+  ctx.save();
+  for (const [key, p] of impactPulses) {
+    const age = (now - p.t0) / 1000;
+    if (age > IMPACT_DURATION) {
+      impactPulses.delete(key);
+      continue;
+    }
+    const k = age / IMPACT_DURATION;
+    const X = sx(p.x);
+    const Y = sy(p.y);
+    ctx.globalAlpha = 1 - k;
+    ctx.strokeStyle = '#D85A30';
+    ctx.lineWidth = 2.2 * (1 - k) + 0.8;
+    ctx.beginPath();
+    ctx.arc(X, Y, 5 + 22 * k * (0.45 + p.strength), 0, Math.PI * 2);
+    ctx.stroke();
+    if (p.strength > 0.22) {
+      const len = 6 + 12 * k;
+      const base = Math.atan2(-p.dir.y, p.dir.x);
+      for (let i = 0; i < 6; i += 1) {
+        const a = base + (i - 2.5) * 0.45;
+        ctx.beginPath();
+        ctx.moveTo(X + Math.cos(a) * 7, Y + Math.sin(a) * 7);
+        ctx.lineTo(X + Math.cos(a) * (7 + len), Y + Math.sin(a) * (7 + len));
+        ctx.stroke();
+      }
+    }
+    ctx.globalAlpha = Math.max(0, 1 - k * 1.3);
+    ctx.fillStyle = '#8A4A12';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(p.text, X, Y - 16 - 10 * k);
+  }
+  ctx.restore();
+}
+
+/** 受撞物体的描边闪光：0.2 s 内在物体外接圆上画一圈渐隐高亮 */
+function drawBodyFlashes() {
+  if (!ctx) return;
+  const now = performance.now();
+  for (const [id, t0] of bodyFlashes) {
+    const age = (now - t0) / 1000;
+    if (age > FLASH_DURATION) {
+      bodyFlashes.delete(id);
+      continue;
+    }
+    const b = state.frame?.bodies[id];
+    const e = state.scene.entities.find((x) => x.id === id);
+    if (!b || !e) continue;
+    ctx.save();
+    ctx.globalAlpha = 1 - age / FLASH_DURATION;
+    ctx.strokeStyle = '#D85A30';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(sx(b.position.x), sy(b.position.y), halfHeightOf(e) * cam.scale + 7, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function drawSnapHint() {
@@ -893,6 +1018,8 @@ function draw() {
   if (!state.fbd.enabled) for (const e of state.scene.entities) drawVectors(e);
   drawSelection();
   drawFBD();
+  drawImpacts();
+  drawBodyFlashes();
   drawSnapHint();
 
   ctx.save();
@@ -942,6 +1069,7 @@ function onWheel(ev: WheelEvent) {
   view.px = mx - wx * cam.scale - base.ox;
   view.py = my + wy * cam.scale - base.oy;
   applyView();
+  markViewportDirty();
 }
 
 function halfHeightOf(e: Entity): number {
@@ -1244,6 +1372,8 @@ function onPointerUp(ev: PointerEvent) {
   const el = canvasRef.value;
   if (panning) {
     panning = null;
+    // 平移结束才写一次，不随每一帧触发保存
+    markViewportDirty();
     if (el) {
       el.releasePointerCapture(ev.pointerId);
       el.style.cursor = 'default';

@@ -6,6 +6,7 @@
  */
 import { Settings } from 'planck';
 import { PhysicsEngine } from '../src/physics';
+import type { ImpactEvent } from '../src/physics-state';
 import type { Entity, Scene } from '../src/types';
 
 const G = 9.8;
@@ -817,6 +818,59 @@ function firstReboundApex(eng: PhysicsEngine, id: string, seconds: number): numb
       check('受力·向心力不是独立的力', 0, b.forces.filter((f) => f.label.includes('向心力')).length, 0.01);
     }
   }
+}
+
+/* ---------------- 17. 碰撞事件管线 ----------------
+ * post-solve 的法向冲量显著大于稳态支持力冲量（mg·dt ≈ 0.04 m/s 的速度变化）时
+ * 判定为一次碰撞事件，随帧快照发布。自检对拍课本结论：
+ * 等质量弹性碰撞交换速度、冲量 J = m·Δv；落地事件 v_before = √(2gh)、e=0 时 v_after = 0；
+ * 静止放置不产生事件。
+ */
+function collectImpacts(e: PhysicsEngine, steps: number): ImpactEvent[] {
+  const out: ImpactEvent[] = [];
+  for (let i = 1; i <= steps; i += 1) {
+    e.step(DT);
+    out.push(...e.snapshot(i, i * DT).impacts);
+  }
+  return out;
+}
+{
+  // 等质量弹性碰撞：a 以 4 m/s 撞静止 b，碰后 a 停 b 得 4
+  const e = make(
+    scene([
+      track('t', [{ x: 0, y: 0 }, { x: 16, y: 0 }], 0),
+      block('a', 2, 0.165, { v0: 4, mass: 1, restitution: 1 }),
+      block('b', 5, 0.165, { mass: 1, restitution: 1 }),
+    ])
+  );
+  const impacts = collectImpacts(e, 320);
+  const evA = impacts.find((im) => im.bodyId === 'a');
+  const evB = impacts.find((im) => im.bodyId === 'b');
+  check('碰撞事件·等质量弹性碰撞触发 2 份事件', 1, impacts.length === 2 && !!evA && !!evB ? 1 : 0, 0.01);
+  check('碰撞事件·A 沿冲量方向 4 → 0',
+    1, evA && Math.abs(evA.speedBefore + 4) < 0.25 && Math.abs(evA.speedAfter) < 0.25 ? 1 : 0, 0.01);
+  check('碰撞事件·B 沿冲量方向 0 → 4',
+    1, evB && Math.abs(evB.speedBefore) < 0.25 && Math.abs(evB.speedAfter - 4) < 0.25 ? 1 : 0, 0.01);
+  check('碰撞事件·冲量 J = m·Δv = 4 N·s',
+    4, evA ? evA.impulse : 0, 0.35);
+  check('碰撞事件·A 动能变化 ≈ -8 J（转移给 B）',
+    -8, evA ? evA.energyDelta : 0, 0.6);
+}
+{
+  // 落地：v_before = √(2g·5) ≈ 9.90 m/s，restitution = 0 → v_after = 0
+  const e = make(scene([track('gnd', [{ x: 0, y: 0 }, { x: 12, y: 0 }], 0), ball('fb', 3, 5, { restitution: 0 })]));
+  const impacts = collectImpacts(e, 300);
+  const hit = impacts.find((im) => im.bodyId === 'fb');
+  const vFall = Math.sqrt(2 * G * 5);
+  check('碰撞事件·落地恰好触发一次', 1, impacts.length === 1 && !!hit ? 1 : 0, 0.01);
+  check('碰撞事件·落地前速率 = √(2gh)', vFall, hit ? Math.abs(hit.speedBefore) : 0, 0.35);
+  check('碰撞事件·e=0 落地后法向速度归零', 0, hit ? Math.abs(hit.speedAfter) : -1, 0.3);
+}
+{
+  // 静止放在地面上：稳态支持力冲量 ≈ mg·dt，不产生碰撞事件
+  const e = make(scene([track('g', [{ x: 0, y: 0 }, { x: 10, y: 0 }], 0.3), block('st', 3, 0.165, { friction: 0.3 })]));
+  const impacts = collectImpacts(e, 120);
+  check('碰撞事件·静止放置不触发', 0, impacts.length, 0.01);
 }
 
 /* ---------------- 输出 ---------------- */const pad = (s: string, n: number) => (s.length >= n ? s : s + ' '.repeat(n - s.length));

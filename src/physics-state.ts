@@ -117,6 +117,34 @@ export interface ContactState {
   kind: 'surface' | 'body';
 }
 
+/**
+ * 一次碰撞事件：post-solve 的法向冲量显著大于稳态支持力冲量（mg·dt）时判定。
+ * 接触冲量本身仍走 ContactState 的连续力；这里只挑出「撞了一下」的瞬时事件，
+ * 供画布碰撞特效与碰撞前后速度读数使用。
+ */
+export interface ImpactEvent {
+  /** 去重键：步号 + 物体 + 接触对，同一事件在重放时不会重复触发特效 */
+  key: string;
+  /** 受冲击的物体 */
+  bodyId: string;
+  otherId: string | null;
+  otherLabel: string;
+  /** 碰撞点（世界坐标） */
+  point: Vec2;
+  /** 作用在 body 上的冲量方向（单位向量） */
+  normal: Vec2;
+  /** 法向冲量（N·s） */
+  impulse: number;
+  /** 受冲击物体质量（kg） */
+  mass: number;
+  /** 碰撞前 / 后沿冲量方向的速度分量（m/s，含符号） */
+  speedBefore: number;
+  speedAfter: number;
+  /** 该物体整体动能变化（J，负 = 损失） */
+  energyDelta: number;
+  kind: 'surface' | 'body';
+}
+
 export type AttachKind = 'body' | 'surface' | 'world';
 
 export interface LinkEndViewData {
@@ -142,6 +170,8 @@ export interface LinkState extends LinkViewData {
   restLength: number;
   extension: number;
   force: number;
+  /** 绳/杆的松弛量（m）：>0 表示没绷紧、张力恒为 0 */
+  slack: number;
 }
 
 /** 圆周运动：径向 / 切向坐标系所需信息 */
@@ -195,6 +225,8 @@ export interface PhysicsSnapshot {
   /** 与 bodies[id].forces 指向同一批数组，便于按物体索引 */
   forces: Record<string, AppliedForce[]>;
   contacts: ContactState[];
+  /** 本步发生的碰撞事件（可能为空数组）；时间轴回放时逐帧携带 */
+  impacts: ImpactEvent[];
   links: Record<string, LinkState>;
   /** 接触约束是否已经过求解器（t=0 由一次「求解探针」得到，见 physics.ts） */
   solved: boolean;
