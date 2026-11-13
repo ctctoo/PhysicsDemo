@@ -2,7 +2,7 @@ import { markRaw, reactive } from 'vue';
 import { PhysicsEngine } from './physics';
 import { SnapshotTimeline } from './snapshot';
 import { bodyStatesOf, defaultFbdSettings, linkViewsOf } from './physics-state';
-import type { FbdSettings, LinkViewData, PhysicsBody, PhysicsSnapshot } from './physics-state';
+import type { FbdSettings, ImpactEvent, LinkViewData, PhysicsBody, PhysicsSnapshot } from './physics-state';
 import { clone, createDefaultScene, createEntity, entityBounds, hitTest, uid } from './scene';
 import { createCoordinateSystem, normalizeRotation, snapAngle } from './coordinates';
 import type { CoordinateSystem } from './coordinates';
@@ -558,14 +558,23 @@ export function tick(dtSeconds: number): void {
   const step = fixedStep();
   let acc = dtSeconds * state.speed;
   let guard = 0;
+  /** 一个渲染帧内可能跑多个物理步，碰撞往往发生在中间步；
+   *  只发布最后一步的话，碰撞帧永远轮不到被展示，特效与读数都会丢失。
+   *  这里把本帧内所有步的碰撞事件合并，挂到发布帧上。 */
+  const pendingImpacts: ImpactEvent[] = [];
   while (acc >= step && guard < 40) {
     engine.step(step);
-    timeline.append(engine.snapshot(engineIndex + 1, (engineIndex + 1) * step));
+    const snap = engine.snapshot(engineIndex + 1, (engineIndex + 1) * step);
+    timeline.append(snap);
+    if (snap.impacts.length) pendingImpacts.push(...snap.impacts);
     setRecorded(engineIndex + 1);
     acc -= step;
     guard += 1;
   }
   publishFrame(timeline.last());
+  if (pendingImpacts.length && state.frame) {
+    state.frame.impacts = pendingImpacts;
+  }
   pushTrail();
 
   if (engine.outOfBounds) {

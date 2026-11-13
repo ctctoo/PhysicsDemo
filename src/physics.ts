@@ -205,7 +205,6 @@ export class PhysicsEngine {
     world.on('post-solve', (contact: any, impulse: any) => {
       this.reportedContacts.add(contact);
       const dbgN = (impulse.normalImpulses ?? []).reduce((a: number, b: number) => a + b, 0);
-      if (dbgN > 0.5) console.log('[psolve-debug]', 'pn=', dbgN.toFixed(3), 'step=', this.stepIndex);
       this.collectContact(contact, impulse.normalImpulses ?? [], impulse.tangentImpulses ?? []);
     });
 
@@ -1074,7 +1073,6 @@ export class PhysicsEngine {
 
     this.capture();
     this.lastForces = this.aggregator.result();
-    if (this.stepIndex % 60 === 0) console.log('[step-debug]', this.stepIndex, 'world=', !!this.world, 'bodies=', this.dynamicBodies.size);
 
     // 加速度取积分器前后速度差的实测值；合力 / m 另存一份用于教学对照
     this.accelerations = {};
@@ -1179,7 +1177,6 @@ export class PhysicsEngine {
     ): void => {
       if (!ownId || mass <= 0) return;
       if (pn / mass <= 0.15) return;
-      console.log('[recordImpact]', ownId, 'dv=', (pn / mass).toFixed(2), 'step=', this.stepIndex);
       const cooldownKey = `${pair}:${ownId}`;
       const last = this.impactCooldown.get(cooldownKey) ?? -99;
       if (this.stepIndex - last < 6) return;
