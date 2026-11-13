@@ -75,6 +75,7 @@ export function createBlankDocument(title = '未命名实验'): ExperimentDocume
       showGrid: true,
       showVectors: true,
       showTrails: true,
+      showImpacts: true,
       showForces: false,
       snap: true,
       smooth: true,

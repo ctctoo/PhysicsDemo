@@ -62,6 +62,7 @@ export interface DocumentDisplay {
   showGrid: boolean;
   showVectors: boolean;
   showTrails: boolean;
+  showImpacts: boolean;
   showForces: boolean;
   snap: boolean;
   smooth: boolean;

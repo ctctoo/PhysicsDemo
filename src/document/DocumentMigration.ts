@@ -73,6 +73,7 @@ export function normalizeDocument(input: ExperimentDocument): ExperimentDocument
     showGrid: d.showGrid ?? true,
     showVectors: d.showVectors ?? true,
     showTrails: d.showTrails ?? true,
+    showImpacts: d.showImpacts ?? true,
     showForces: d.showForces ?? defaultFbdSettings().enabled,
     snap: d.snap ?? true,
     smooth: d.smooth ?? true,

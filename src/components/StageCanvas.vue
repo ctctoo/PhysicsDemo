@@ -628,7 +628,7 @@ const IMPACT_DURATION = 0.5;
 const FLASH_DURATION = 0.2;
 
 function drawImpacts() {
-  if (!ctx) return;
+  if (!ctx || !state.showImpacts) return;
   const now = performance.now();
   for (const ev of state.frame?.impacts ?? []) {
     if (impactPulses.has(ev.key)) continue;
@@ -687,7 +687,7 @@ function drawImpacts() {
 
 /** 受撞物体的描边闪光：0.2 s 内在物体外接圆上画一圈渐隐高亮 */
 function drawBodyFlashes() {
-  if (!ctx) return;
+  if (!ctx || !state.showImpacts) return;
   const now = performance.now();
   for (const [id, t0] of bodyFlashes) {
     const age = (now - t0) / 1000;

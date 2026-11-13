@@ -27,6 +27,7 @@ export const state = reactive({
   showGrid: true,
   showVectors: true,
   showTrail: true,
+  showImpacts: true,
   snap: true,
   smooth: true,
   snapHint: null as { x: number; y: number; kind: string; guideX: number | null; guideY: number | null } | null,
@@ -104,7 +105,7 @@ export function renameScene(name: string): void {
 
 /** 顶栏 / 面板的显示开关统一入口，保证改动能被自动保存捕获 */
 export function setDisplayFlag(
-  key: 'showGrid' | 'showVectors' | 'showTrail' | 'snap' | 'smooth' | 'mode' | 'inspectorTab' | 'speed' | 'fbd',
+  key: 'showGrid' | 'showVectors' | 'showTrail' | 'showImpacts' | 'snap' | 'smooth' | 'mode' | 'inspectorTab' | 'speed' | 'fbd',
   value: boolean | number | string
 ): void {
   (state as unknown as Record<string, unknown>)[key] = value;
@@ -805,6 +806,7 @@ export function captureRuntime(): RuntimeSnapshot {
     showGrid: state.showGrid,
     showVectors: state.showVectors,
     showTrail: state.showTrail,
+    showImpacts: state.showImpacts,
     snap: state.snap,
     smooth: state.smooth,
     mode: state.mode,
@@ -849,6 +851,7 @@ export function restoreRuntime(rt: RuntimeSnapshot): void {
     state.showGrid = rt.showGrid;
     state.showVectors = rt.showVectors;
     state.showTrail = rt.showTrail;
+    state.showImpacts = rt.showImpacts;
     state.snap = rt.snap;
     state.smooth = rt.smooth;
     state.mode = rt.mode;

@@ -39,6 +39,7 @@ export interface RuntimeSnapshot {
   showGrid: boolean;
   showVectors: boolean;
   showTrail: boolean;
+  showImpacts: boolean;
   snap: boolean;
   smooth: boolean;
   mode: SceneMode;
@@ -94,6 +95,7 @@ export function captureToDocument(doc: ExperimentDocument, rt: RuntimeSnapshot):
     showGrid: rt.showGrid,
     showVectors: rt.showVectors,
     showTrails: rt.showTrail,
+    showImpacts: rt.showImpacts,
     showForces: rt.fbd.enabled,
     snap: rt.snap,
     smooth: rt.smooth,
@@ -153,6 +155,7 @@ export function documentToRuntime(doc: ExperimentDocument): RuntimeSnapshot {
     showGrid: doc.display.showGrid,
     showVectors: doc.display.showVectors,
     showTrail: doc.display.showTrails,
+    showImpacts: doc.display.showImpacts,
     snap: doc.display.snap,
     smooth: doc.display.smooth,
     mode: ui.mode,

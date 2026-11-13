@@ -142,6 +142,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
       <button :class="['btn', { on: state.showGrid }]" @click="setDisplayFlag('showGrid', !state.showGrid)">网格</button>
       <button :class="['btn', { on: state.showVectors }]" @click="setDisplayFlag('showVectors', !state.showVectors)">矢量</button>
       <button :class="['btn', { on: state.showTrail }]" @click="setDisplayFlag('showTrail', !state.showTrail)">轨迹</button>
+      <button :class="['btn', { on: state.showImpacts }]" @click="setDisplayFlag('showImpacts', !state.showImpacts)" title="碰撞时的扩散圆环、放射线与碰撞前后速度读数">碰撞特效</button>
       <span class="sep"></span>
       <button
         :class="['btn', { on: state.snap }]"
