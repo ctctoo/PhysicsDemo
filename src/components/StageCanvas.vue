@@ -630,9 +630,6 @@ const FLASH_DURATION = 0.2;
 function drawImpacts() {
   if (!ctx) return;
   const now = performance.now();
-  if (state.frame && (state.frame.impacts?.length ?? 0) > 0) {
-    console.log('[impact-debug]', state.frame.index, 'impacts:', state.frame.impacts.length, JSON.stringify(state.frame.impacts[0]));
-  }
   for (const ev of state.frame?.impacts ?? []) {
     if (impactPulses.has(ev.key)) continue;
     const dv = Math.abs(ev.speedAfter - ev.speedBefore);

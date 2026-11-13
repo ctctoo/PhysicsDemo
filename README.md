@@ -1,8 +1,9 @@
 # PhysicsDemo
 
 > 面向中学力学的 2D 组件化物理实验台：拼装场景 → 运行仿真 → **冻结任意时刻** → 对这个瞬间做**受力分析**。
+> 支持类似 VS Code 的**多标签实验工作区**：一个标签页 = 一份独立的 `.physdemo` 实验文件。
 
-`Vue 3` · `TypeScript` · `Vite` · `planck.js` · `Canvas 2D`
+`Vue 3` · `TypeScript` · `Vite` · `planck.js` · `Canvas 2D` · `IndexedDB`
 
 与「一个暂停按钮 + 几根力箭头」不同，PhysicsDemo 把受力数据交给物理引擎统一产生：支持力、摩擦力、碰撞冲量来自约束求解器，弹簧/绳/关节力来自施力处，分析层只读取同一帧快照。因此画面停住的那一刻，位置、速度、加速度、接触状态、弹簧形变量和受力箭头必然是同一份数据。
 
@@ -14,6 +15,7 @@
 - [界面与功能](#界面与功能)
 - [核心能力](#核心能力)
 - [快捷键](#快捷键)
+- [多标签实验工作区](#多标签实验工作区)
 - [架构](#架构)
 - [验证](#验证)
 - [场景文件格式](#场景文件格式)
@@ -31,7 +33,7 @@ npm install
 npm run dev
 ```
 
-打开 <http://localhost:5173>。首屏已载入默认场景「斜面滑行 + 竖直圆环临界」，按 `Space` 即可开始实验。
+打开 <http://localhost:5173>。首屏创建一个空白实验标签，从左侧组件库拖入组件后按 `Space` 即可开始实验；顶栏下方的 `+` 可新建更多实验，标签之间互不影响。旧版场景 JSON 仍可通过「文件 → 导入」在新标签打开。
 
 ```bash
 npm run build     # vue-tsc 类型检查 + 生产构建，产物在 dist/
@@ -46,7 +48,8 @@ npm run preview   # 本地预览构建结果
 
 | 区域 | 内容 |
 | --- | --- |
-| 顶部工具栏 | 场景名、播放/暂停、单步、受力、重置、倍速（0.25×–2×）、撤销/重做、初中/高中模式、坐标系、网格/矢量/轨迹/吸附/平滑开关、保存/打开 JSON |
+| 顶部工具栏 | 场景名、播放/暂停、单步、受力、重置、倍速（0.25×–2×）、撤销/重做、初中/高中模式、坐标系、网格/矢量/轨迹/吸附/平滑开关、保存、文件菜单 |
+| 标签栏 | 实验标签（双击重命名、`×` 关闭、`+` 新建、右键菜单、拖动排序、横向滚动）、运行状态点、未保存蓝点、保存状态与自动保存开关 |
 | 左侧组件库 | 13 种可拖拽组件 |
 | 中间画布 | 场景绘制、选中与顶点编辑、吸附、缩放平移、受力矢量叠加 |
 | 右侧属性面板 | **属性 / 运动 / 受力分析** 三个 Tab |
@@ -103,7 +106,8 @@ npm run preview   # 本地预览构建结果
 
 ### 场景导入导出
 
-「保存」导出 `<场景名>.json`，「打开」载入。格式为纯 JSON，缺失 `world` / `coordinateSystems` 时自动补默认值，兼容旧文件。
+「保存」把当前标签落到 IndexedDB 并更新保存状态；「文件」菜单提供全部保存 / 另存为 / 导入 / 导出 `.physdemo` / 最近打开的实验。
+导入**永远在新标签打开**，不会覆盖当前实验；旧版 `<场景名>.json` 也能导入（缺 `world` / `coordinateSystems` 时自动补默认值）。
 
 ---
 
@@ -121,8 +125,50 @@ npm run preview   # 本地预览构建结果
 | `Ctrl/Cmd + Z` | 撤销 |
 | `Ctrl/Cmd + Shift + Z`、`Ctrl/Cmd + Y` | 重做 |
 | `Ctrl/Cmd + C` / `+ V` | 复制 / 粘贴选中组件 |
+| `Ctrl/Cmd + S` | 保存当前实验 |
+| `Ctrl/Cmd + Shift + S` | 全部保存 |
 
 输入框聚焦时不响应普通快捷键；时间轴轨道聚焦后 `←` / `→` 也可单步。
+
+---
+
+## 多标签实验工作区
+
+**一个标签页就是一份独立的实验文件**：画布对象、坐标系、物理环境、仿真时刻、视口、显示配置和撤销/重做历史全部按文档隔离。
+
+### 文档内容
+
+`ExperimentDocument`（`src/document/ExperimentDocument.ts`）沿用项目已有的 `Scene` / `Entity` / `CoordinateSystem` 模型，不另造一套物理对象：
+
+| 分组 | 内容 |
+| --- | --- |
+| 基础信息 | `id`、`title`、`createdAt`、`updatedAt`、`schemaVersion`、`revision` |
+| `scene` | 物体 / 轨道 / 坐标系等画布内容（即 `Scene`） |
+| `physics` | 重力矢量、固定步长、摩擦开关、仿真模式 |
+| `simulation` | 当前时刻、运行状态、`bodyStates`、检查点 id |
+| `viewport` | 缩放与平移（每个实验独立） |
+| `display` / `ui` | 网格 / 矢量 / 轨迹 / 受力开关、初中高中模式、选中项、受力分析配置 |
+| `runtime` | 重置基线、`t=0` 关键场景、引擎步号、冻结帧、**独立**撤销/重做栈、轨迹 |
+
+### 引擎隔离
+
+采用**单活动物理引擎模式**：全局只有一个 `PhysicsEngine` 与 `SnapshotTimeline`。切换标签时先把当前文档的完整状态捕获下来并落盘，自动暂停，再从目标文档的 `t=0` 关键场景确定性重放到保存时刻，恢复画布与面板；目标标签一律以**暂停态**呈现，需用户主动点播放。后台继续运行留作后续选项。
+
+### 保存与恢复
+
+| 触发 | 行为 |
+| --- | --- |
+| 普通编辑 | 500ms 防抖后写 IndexedDB |
+| 连续拖动 | `beginEdit` 挂起、`endEdit` 松手后只写一次 |
+| 仿真运行中 | 每 1.5s 写一个检查点 |
+| 暂停 / 切换标签 / 关闭标签 / 切后台 | 立即写入 |
+| 保存按钮 / `Ctrl+S` | 保存当前实验；`Ctrl+Shift+S` 全部保存 |
+
+写入走**串行队列 + 文档版本号**，旧内容不会覆盖新内容；失败时状态明确显示「保存失败」并提供重试，不会把「点了保存」当成「已保存」。完整文档存 IndexedDB（`physicsdemo-workspace`），`localStorage` 只存标签顺序、活动标签与异常退出标记。重启后恢复全部标签、顺序、活动标签、视口与物理状态，且**一律暂停**。异常退出时可从最近有效检查点恢复。
+
+### 标签操作
+
+双击重命名、`×` 关闭（**不等于删除文件**）、`+` 新建（空白 / 从当前实验复制，复制时重新生成所有对象 ID）、右键菜单（重命名 / 复制 / 保存 / 显示文件位置 / 关闭当前 / 关闭其他）、拖动排序。`deleteDocument` 会拒绝删除仍被任何标签引用的实验。
 
 ---
 
@@ -156,13 +202,21 @@ src/
   physics-state.ts      状态模型与数据契约
   snapshot.ts           PhysicsSnapshot 时间轴存储
   analysis.ts           坐标系、分解、屏幕空间矢量几何
-  store.ts              全局状态、播放/暂停/重放、唯一帧发布
+  store.ts              活动文档状态、播放/暂停/重放、captureRuntime/restoreRuntime
   collision.ts paths.ts snap.ts scene.ts params.ts types.ts
   coordinates.ts coordinate-layer.ts extra-components.ts
-  components/           TopBar / Palette / StageCanvas / Inspector
+  document/             ExperimentDocument / DocumentFactory
+                        DocumentSerializer / DocumentMigration
+  persistence/          PersistenceAdapter / IndexedDbAdapter / MemoryAdapter
+                        DocumentRepository / AutoSaveManager / RecoveryManager
+  workspace/            WorkspaceManager / DocumentManager / TabManager
+                        WorkspaceSession
+  simulation/           SimulationRuntimeManager / SimulationSnapshot
+  components/           TopBar / DocumentTabBar / DocumentTab / NewDocumentMenu
+                        SaveStatus / Palette / StageCanvas / Inspector
                         TimelineBar / ForcePanel / MotionPanel / CoordPanel
-scripts/                physics-check / smoke-runtime / components-check
-                        coordinate-check / bench / _probe-spring
+scripts/                physics-check / smoke-runtime / workspace-check
+                        components-check / coordinate-check / bench / _probe-spring
 docs/                   需求分析.md（需求 + 实现记录）、document.md、img/
 ```
 
@@ -177,8 +231,9 @@ docs/                   需求分析.md（需求 + 实现记录）、document.md
 | 命令 | 覆盖内容 | 当前结果 |
 | --- | --- | --- |
 | `npm run build` | `vue-tsc --noEmit` 类型检查 + Vite 生产构建 | 通过 |
-| `npm run check:physics` | 71 项课本公式对拍：运动学、摩擦、碰撞守恒、圆环过顶临界、焊接接缝能量守恒、拱桥脱离、弹簧/绳、恢复系数、分段摩擦、确定性，以及统一受力管线（`ΣF=mg`、`N=mg`、`N=mg·cosθ`、`f=μmg·cosθ`、`|F|=k|Δx|`、`ΣFᵣ=−mv²/r`） | **69 通过 / 2 已知偏差 / 0 失败** |
+| `npm run check:physics` | 80 项课本公式对拍：运动学、摩擦、碰撞守恒、圆环过顶临界、焊接接缝能量守恒、拱桥脱离、弹簧/绳、恢复系数、分段摩擦、确定性，以及统一受力管线（`ΣF=mg`、`N=mg`、`N=mg·cosθ`、`f=μmg·cosθ`、`|F|=k|Δx|`、`ΣFᵣ=−mv²/r`） | **78 通过 / 2 已知偏差 / 0 失败** |
 | `npm run check:runtime` | 33 项架构回归：暂停完全冻结、单步、时间轴预览与提交、画面与受力同源、确定性重放逐位一致、缩放 0.35×–4× 箭头长度不变，以及「绘制路径不得引用 `cam.scale`」的源码级守卫 | **全通过** |
+| `npm run check:workspace` | 15 项多标签保存专项验收：对象/坐标系/重力隔离、3 秒仿真切换恢复、关闭重开、会话与视口恢复、拖动防抖与串行写入不覆盖、删除引用保护、复制 ID 重生成、导入新标签、崩溃恢复、保存失败显式报错 | **15 通过 / 0 失败** |
 
 另有 4 个未接入 npm scripts 的脚本，可按需运行：
 
@@ -202,7 +257,9 @@ npx esbuild scripts/_probe-spring.ts --bundle --platform=node --format=cjs --out
 
 ## 场景文件格式
 
-简化示例（参数可省略，读取时按各组件默认值补齐）：
+主格式为 `.physdemo`：外层 `{ format, schemaVersion, exportedAt, document }`，`document` 即完整的 `ExperimentDocument`（见[多标签实验工作区](#多标签实验工作区)），其中 `scene` 沿用下面的旧场景结构。旧版纯 `Scene` JSON 仍可直接导入并自动迁移。
+
+旧版 `Scene` 简化示例（参数可省略，读取时按各组件默认值补齐）：
 
 ```json
 {
@@ -232,7 +289,7 @@ npx esbuild scripts/_probe-spring.ts --bundle --platform=node --format=cjs --out
 }
 ```
 
-`world.fixedStep` 即 `1/240 s`；`coordinateSystems` 为可选标注字段，旧文件缺省时按「无坐标系」处理。初中/高中模式是运行时 UI 状态，不写入文件。
+`world.fixedStep` 即 `1/240 s`；`coordinateSystems` 为可选标注字段，旧文件缺省时按「无坐标系」处理。旧版文件里初中/高中模式不写入；`.physdemo` 会把它作为 `ui.mode` 随实验保存。
 
 ---
 
