@@ -123,7 +123,7 @@ async function main(): Promise<void> {
 
   let cId = '';
   let timeAt3 = 0;
-  await check('③ A 运行到 3 秒切到 B 再返回，恢复到约 3 秒的暂停态', async () => {
+  await check('③ A 运行到 3 秒切到 B 再返回，打开即回到开头（编辑态）', async () => {
     await w.createBlank();
     cId = w.view.activeId as string;
     state.viewport.zoom = 1.7;
@@ -137,8 +137,16 @@ async function main(): Promise<void> {
     assert(state.running, '切换前应处于运行中');
     await w.activate(bId);
     assert(!state.running, '切换标签后当前实验自动暂停');
+    // 切走前 C 已跑到 3 秒；落盘必须只保存设计场景，不能带运行时刻 / 末帧等死载荷
+    const savedRun = await adapter.load(cId);
+    assert(savedRun!.simulation.currentTime === 0, '保存的运行文档不落盘仿真时刻');
+    assert(Object.keys(savedRun!.simulation.bodyStates).length === 0, '保存的运行文档不落盘 bodyStates');
+    assert(savedRun!.runtime.simulationScene === null, '保存的运行文档不落盘 t=0 关键场景副本');
+    assert(savedRun!.runtime.engineIndex === 0 && savedRun!.runtime.recordedTime === 0, '保存的运行步号归零');
+    assert(savedRun!.runtime.trail.length === 0, '保存的运行文档不落盘轨迹');
     await w.activate(cId);
-    assert(Math.abs(state.time - timeAt3) < 0.06, `恢复后应停在约 3 秒，实际 ${state.time.toFixed(3)}s`);
+    // 新行为：打开 / 切回文档一律停在开头（t=0 编辑态），不再恢复保存的末帧
+    assert(state.time < 0.06, `切回后应回到开头，实际 ${state.time.toFixed(3)}s`);
     assert(!state.running, '恢复后保持暂停，不自动运行');
     assert(Math.abs(state.viewport.zoom - 1.7) < 1e-9, '每个文档的画布视口独立恢复');
     assert(state.viewport.px === 33 && state.viewport.py === -12, '视口偏移独立恢复');
@@ -171,6 +179,7 @@ async function main(): Promise<void> {
     assert(cs.length === 1 && Math.abs(cs[0].rotation - coordRotation) < 1e-9, '坐标系与旋转角恢复');
     assert(state.scene.entities.length === 2, '对象数量恢复');
     assert(!state.running, '重新打开保持暂停');
+    assert(state.time === 0, '重新打开固定回到 t=0 编辑态');
   });
 
   await check('⑦ 连续拖动 30 次不产生大量保存，且旧数据不覆盖新数据', async () => {
@@ -225,10 +234,27 @@ async function main(): Promise<void> {
     }
   });
 
+  await check('检查点只服务当前标签，删除实验时一并清理', async () => {
+    const orphan = w.documents.createBlank('检查点生命周期');
+    await w.documents.persist(orphan, 'manual');
+    await w.repository.saveCheckpoint(orphan);
+    assert(!!(await adapter.loadLatestCheckpoint([orphan.id])), '检查点已写入');
+    const openIds = w.view.tabs.map((t) => t.documentId);
+    const offer = await w.recovery.offer(openIds);
+    assert(!offer || offer.doc.id !== orphan.id, '恢复候选不会带上未打开的文档');
+    assert(await w.deleteDocument(orphan.id), '未打开的文档可以删除');
+    assert((await adapter.loadLatestCheckpoint([orphan.id])) === null, '删除实验时检查点同步清理');
+    w.documents.remove(orphan.id);
+  });
+
   await check('复制实验重新生成所有对象 ID，且不共享引用', () => {
     const source = w.documentOf(aId)!;
+    source.ui.selectedId = source.scene.entities[0]?.id ?? null;
+    source.ui.selectedVertex = 0;
     const copy = duplicateDocument(source, '斜面副本');
     assert(copy.id !== source.id, '文档 id 不同');
+    assert(copy.ui.selectedId === null && copy.ui.selectedVertex === null, '副本不保留指向旧 ID 的选择态');
+    assert(copy.ui.selectedCoordId === null, '副本不保留旧坐标系选择态');
     assert(copy.scene.entities.length === source.scene.entities.length, '对象数量一致');
     const oldIds = new Set(source.scene.entities.map((e) => e.id));
     assert(copy.scene.entities.every((e) => !oldIds.has(e.id)), '所有实体 ID 重新生成');
@@ -237,6 +263,38 @@ async function main(): Promise<void> {
     assert(source.scene.entities[0].x !== 999, '修改副本不影响源文档');
     assert(copy.runtime.undo.length === 0, '副本历史清空');
     assert(copy.simulation.currentTime === 0, '副本仿真状态归零');
+  });
+
+  await check('复制实验时弹簧/绳的端点绑定同步换成新 ID', () => {
+    const source = createBlankDocument('显式连接');
+    source.scene.entities.push(
+      {
+        id: 'blk-1',
+        type: 'block',
+        name: '滑块',
+        x: 2,
+        y: 3,
+        rotation: 0,
+        params: { mass: 1, width: 0.45, height: 0.32, friction: 0.3, restitution: 0.12, v0: 0, direction: 0 },
+        style: { fill: '#fff', stroke: '#000' },
+      },
+      {
+        id: 'sp-1',
+        type: 'spring',
+        name: '弹簧',
+        x: 2,
+        y: 5,
+        rotation: 0,
+        params: { length: 2, angle: 270, k: 20, damping: 0, aBody: '', bBody: 'blk-1', bx: 2, by: 3 },
+        style: { fill: 'none', stroke: '#B45309' },
+      }
+    );
+    const copy = duplicateDocument(source, '显式连接副本');
+    const spring = copy.scene.entities.find((e) => e.type === 'spring')!;
+    const target = copy.scene.entities.find((e) => e.type === 'block')!;
+    assert(spring.params.bBody === target.id, '副本的端点绑定指向副本自己的物体');
+    assert(spring.params.bBody !== 'blk-1', '不再引用源文档的旧 ID');
+    assert(spring.params.aBody === '', '固定端保持为空');
   });
 
   await check('文档序列化 round-trip 与旧场景迁移', () => {
@@ -253,6 +311,51 @@ async function main(): Promise<void> {
     const migrated = migrateDocument(legacy);
     assert(migrated.title === '旧场景', '旧场景名保留');
     assert(migrated.scene.entities.length === 0 && migrated.runtime.undo.length === 0, '缺字段补默认值');
+  });
+
+  await check('导入校验：坏 meta/world/坐标/轨迹被规范化而不是崩溃', () => {
+    const bad = migrateDocument({
+      title: '坏文件',
+      scene: {
+        schemaVersion: '1.0',
+        meta: '不是对象',
+        world: 42,
+        entities: [
+          { id: 't1', type: 'track', x: 0, y: 0, points: [{ x: 0, y: 0 }, { x: Number.NaN, y: 1 }, { x: 2, y: 0 }] },
+          { id: 'bad', type: 'ball', x: 'oops', y: 1 },
+          { id: 'dup', type: 'ball', x: 1, y: 1 },
+          { id: 'dup', type: 'ball', x: 2, y: 2 },
+        ],
+        coordinateSystems: [
+          { id: 'c1', origin: { x: Number.NaN, y: 0 } },
+          { id: 'c2', origin: { x: 0, y: 0 }, display: 'oops', scale: { unit: 'km' } },
+        ],
+      },
+      runtime: {
+        baseline: 'broken',
+        simulationScene: [],
+        trail: [{ x: Number.NaN, y: 1 }, { x: 1, y: 2 }],
+        undo: [1, '{}'],
+      },
+    });
+    assert(bad.scene.meta.name === '坏文件', 'meta 不是对象时回退到标题');
+    assert(bad.scene.world.gravity === 9.8 && bad.scene.world.fixedStep === 1 / 240, 'world 损坏时回退默认值');
+    const track = bad.scene.entities.find((e) => e.type === 'track')!;
+    assert(track?.points?.length === 2 && track.points.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y)), '轨道点过滤 NaN');
+    assert(bad.scene.entities.length === 2, `坏坐标/重复 ID 的实体应被剔除，实际 ${bad.scene.entities.length}`);
+    assert(bad.scene.coordinateSystems?.length === 1, '原点非法的坐标系被剔除');
+    assert(bad.scene.coordinateSystems?.[0].scale.unit === 'm', '未知单位回退为米');
+    assert(bad.runtime.baseline.entities.length === 2, 'baseline 损坏时回退为当前场景');
+    assert(bad.runtime.simulationScene === null, '非法 simulationScene 置空');
+    assert(bad.runtime.trail.length === 1, '轨迹只保留有限点');
+    assert(bad.runtime.undo.length === 1, '历史栈只保留字符串快照');
+    let future = false;
+    try {
+      migrateDocument({ schemaVersion: 99, entities: [] });
+    } catch {
+      future = true;
+    }
+    assert(future, '旧格式单场景同样受版本闸门保护');
   });
 
   await check('导入文件总是作为新标签打开，不覆盖当前标签', async () => {
@@ -298,6 +401,22 @@ async function main(): Promise<void> {
   await check('崩溃恢复：异常退出标记 + 最近有效检查点', async () => {
     const id = w.view.activeId as string;
     const doc = w.documentOf(id)!;
+    // 旧版检查点可能带着运行态载荷：采纳时必须清掉，不能借恢复通道写回正式文件
+    doc.simulation.currentTime = 3.2;
+    doc.simulation.bodyStates = {
+      'stale-body': {
+        position: { x: 1, y: 2 },
+        velocity: { x: 0, y: 0 },
+        rotation: 0,
+        angularVelocity: 0,
+        acceleration: { x: 0, y: 0 },
+        mass: 1,
+      },
+    };
+    doc.runtime.simulationScene = JSON.parse(JSON.stringify(doc.scene));
+    doc.runtime.engineIndex = 768;
+    doc.runtime.recordedTime = 3.2;
+    doc.runtime.trail = [{ x: 1, y: 1 }];
     await w.repository.saveCheckpoint(doc);
     mem.set('physdemo.workspace.alive', '1'); // 模拟进程被杀，未清理标记
     const w3 = make(adapter);
@@ -306,6 +425,71 @@ async function main(): Promise<void> {
     await w3.recover();
     assert(!w3.view.recoveryTitle, '采纳后提示消失');
     assert(!state.running, '恢复的实验保持暂停');
+    const accepted = await adapter.load(id);
+    assert(
+      accepted!.simulation.currentTime === 0 && Object.keys(accepted!.simulation.bodyStates).length === 0,
+      '采纳的检查点不保留旧仿真时刻与刚体状态'
+    );
+    assert(
+      accepted!.runtime.simulationScene === null &&
+        accepted!.runtime.engineIndex === 0 &&
+        accepted!.runtime.recordedTime === 0 &&
+        accepted!.runtime.trail.length === 0,
+      '采纳的检查点不保留旧末帧 / 步号 / 轨迹'
+    );
+  });
+
+  await check('并发切换标签不会串档（单飞令牌）', async () => {
+    const w5 = make(new MemoryAdapter());
+    await w5.init();
+    const aId = w5.view.activeId as string;
+    addEntity('block');
+    await w5.saveCurrent();
+
+    await w5.createBlank();
+    const bId = w5.view.activeId as string;
+    addEntity('ring');
+    await w5.saveCurrent();
+
+    await w5.createBlank();
+    const cId = w5.view.activeId as string;
+    addEntity('ball');
+    await w5.saveCurrent();
+
+    await w5.activate(aId);
+    // 连续点两次：只有最后一次有权改动活动文档
+    const p1 = w5.activate(bId);
+    const p2 = w5.activate(cId);
+    await Promise.all([p1, p2]);
+
+    assert(w5.view.activeId === cId, `活动标签应为最后点击的 C，实际 ${w5.view.activeId}`);
+    assert(state.scene.entities.some((e) => e.type === 'ball'), '引擎里应是 C 的场景');
+    assert(!state.scene.entities.some((e) => e.type === 'ring'), '不应混入中间标签 B 的场景');
+  });
+
+  await check('损坏的实验文件不会让启动白屏', async () => {
+    const brokenStore = new MemoryAdapter();
+    const w6 = make(brokenStore);
+    await w6.init();
+    const goodId = w6.view.activeId as string;
+    const raw = (brokenStore as unknown as { store: Map<string, string> }).store;
+    assert(raw.has(goodId), '初始化文档应已落盘');
+    // 伪造一条无法解析的记录，并把它写进会话
+    raw.set('doc-broken', '{ this is not json');
+    mem.set(
+      'physdemo.workspace.session',
+      JSON.stringify({
+        openDocumentIds: ['doc-broken', goodId],
+        tabOrder: ['doc-broken', goodId],
+        activeDocumentId: goodId,
+        lastOpenedAt: Date.now(),
+      })
+    );
+    const w6b = make(brokenStore);
+    await w6b.init();
+    assert(w6b.view.ready, '启动必须完成（不能停在白屏）');
+    assert(w6b.view.tabs.length === 1, `损坏文档应被跳过，实际打开 ${w6b.view.tabs.length} 个标签`);
+    assert(w6b.view.notice.includes('损坏'), '应提示有文件被跳过');
   });
 
   await check('自动保存失败会显示 error，而不是假装已保存', async () => {
@@ -327,6 +511,32 @@ async function main(): Promise<void> {
     const retried = await w4.retrySave();
     assert(retried, '重试后应成功');
     assert(w4.view.saveState !== 'error', '重试成功后错误状态清除');
+  });
+
+  await check('保存失败时拒绝关闭标签，不丢工作副本', async () => {
+    const flaky = new MemoryAdapter();
+    const originalSave = flaky.save.bind(flaky);
+    const w7 = make(flaky);
+    await w7.init();
+    const id = w7.view.activeId as string;
+    addEntity('block');
+    await w7.saveCurrent();
+    addEntity('ball'); // 产生未落盘修改
+    let fail = true;
+    flaky.save = async (doc) => {
+      if (fail) throw new Error('模拟磁盘写入失败');
+      return originalSave(doc);
+    };
+    await w7.closeTab(id);
+    assert(w7.view.tabs.some((t) => t.id === id), '保存失败时标签必须保留');
+    assert(!!w7.documentOf(id), '工作副本必须保留');
+    assert(w7.view.notice.includes('保存失败'), '必须提示用户保存失败');
+    assert(w7.view.saveState === 'error', '保存状态应保持为 error 以便重试');
+    fail = false;
+    await w7.closeTab(id);
+    assert(!w7.view.tabs.some((t) => t.id === id), '存储恢复后允许关闭');
+    const saved = await flaky.load(id);
+    assert(saved?.scene.entities.length === 2, `关闭前修改应已落盘，实际 ${saved?.scene.entities.length}`);
   });
 
   // 关掉所有检查点 interval，否则 Node 进程不会自然退出

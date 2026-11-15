@@ -1,0 +1,40 @@
+appId: com.physicsdemo.desktop
+productName: PhysicsDemo
+copyright: Copyright © 2026 PhysicsDemo
+
+directories:
+  output: win-dist
+  buildResources: build
+
+# 复用本地已解压的 Electron 运行时，避免每次打包都重新下载/解压
+electronDist: .electron-dist
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+
+asar: true
+compression: maximum
+
+win:
+  target:
+    - target: portable
+      arch: [x64]
+    - target: nsis
+      arch: [x64]
+  icon: build/icon.png
+  artifactName: PhysicsDemo-${version}-${arch}.${ext}
+
+portable:
+  artifactName: PhysicsDemo-${version}-portable.exe
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: PhysicsDemo
+  deleteAppDataOnUninstall: false
+  artifactName: PhysicsDemo-${version}-setup.exe

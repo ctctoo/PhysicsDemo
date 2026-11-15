@@ -112,6 +112,13 @@ function regenerateIds(scene: Scene): Map<string, string> {
     cs.id = next;
     if (cs.attachedBodyId) cs.attachedBodyId = map.get(cs.attachedBodyId) ?? cs.attachedBodyId;
   }
+  // 弹簧/绳的端点可能显式绑定了某个刚体：复制时同步换成新 ID
+  for (const e of entities) {
+    for (const key of ['aBody', 'bBody']) {
+      const ref = e.params?.[key];
+      if (typeof ref === 'string' && ref) e.params[key] = map.get(ref) ?? ref;
+    }
+  }
   return map;
 }
 
@@ -154,19 +161,31 @@ export function duplicateDocument(source: ExperimentDocument, title?: string): E
   // 复制不应带入原文档的历史（历史里是带旧 ID 的 JSON 快照）
   copy.runtime.undo = [];
   copy.runtime.redo = [];
-  // 引用完整性：bodyStates / linkViews / states 的键按新 ID 重映射（当前为空，保留给未来扩展）
+  // UI 选择态指向源文档的旧 ID：副本里这些 ID 已全部重新生成，必须清空
+  copy.ui.selectedId = null;
+  copy.ui.selectedCoordId = null;
+  copy.ui.selectedVertex = null;
+  copy.ui.coordTool = false;
+  copy.ui.coordDraft = null;
+  copy.ui.status = '就绪';
+  // 引用完整性：bodyStates 的键按新 ID 重映射（当前为空，保留给未来扩展）
   copy.simulation.bodyStates = remapStateKeys(copy.simulation.bodyStates, map);
   return copy;
 }
 
 /** 由旧版单场景 JSON（Scene）生成一份全新文档，供「打开旧文件」兼容使用 */
 export function documentFromLegacyScene(scene: Scene, title?: string): ExperimentDocument {
-  const doc = createBlankDocument(title ?? scene?.meta?.name ?? '导入的实验');
+  const raw = (scene && typeof scene === 'object' ? scene : {}) as Partial<Scene>;
+  const metaName = raw.meta && typeof raw.meta === 'object' && typeof raw.meta.name === 'string' ? raw.meta.name : '';
+  const doc = createBlankDocument(title ?? (metaName || '导入的实验'));
   doc.scene = deepClone(scene);
-  doc.scene.world = doc.scene.world ?? { gravity: 9.8, fixedStep: 1 / 240 };
+  // meta / world 来自任意 JSON：先判断是不是对象，再补数值，避免在字符串上赋属性
+  doc.scene.meta = raw.meta && typeof raw.meta === 'object' ? { ...raw.meta, name: doc.title } : { name: doc.title };
+  const world = raw.world && typeof raw.world === 'object' ? raw.world : ({} as Scene['world']);
+  const gravity = Number.isFinite(world.gravity) ? world.gravity : 9.8;
+  const fixedStep = Number.isFinite(world.fixedStep) && world.fixedStep > 0 ? world.fixedStep : 1 / 240;
+  doc.scene.world = { gravity, fixedStep };
   doc.scene.coordinateSystems = Array.isArray(doc.scene.coordinateSystems) ? doc.scene.coordinateSystems : [];
-  doc.scene.meta = doc.scene.meta ?? { name: doc.title };
-  doc.scene.meta.name = doc.title;
   doc.physics.gravity = { x: 0, y: -doc.scene.world.gravity };
   doc.physics.fixedDeltaTime = doc.scene.world.fixedStep;
   doc.runtime = emptyRuntime(doc.scene);

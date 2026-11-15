@@ -1,15 +1,12 @@
 /**
  * 文档 ⇄ 运行时状态 的转换层（纯数据，无 Vue / DOM / 引擎依赖）。
  *
- * 单活动物理引擎模式：切换标签时把当前引擎的完整运行状态 capture 成
- * ExperimentDocument，加载目标标签时再从文档确定性重放回去。
+ * 单活动物理引擎模式：切换标签时把当前引擎状态 capture 成 ExperimentDocument。
+ * 打开 / 切回标签一律从设计场景的 t=0 重建（编辑态），不重放保存时的末帧；
+ * 因此仿真时刻、末帧与 t=0 关键场景都不再写入持久化载荷。
  */
 import { deepClone } from '../document/DocumentFactory';
-import type {
-  BodyRuntimeState,
-  ExperimentDocument,
-  SaveReason,
-} from '../document/ExperimentDocument';
+import type { ExperimentDocument, SaveReason } from '../document/ExperimentDocument';
 import type { FbdSettings, LinkViewData, PhysicsSnapshot } from '../physics-state';
 import type { BodyState, Scene, SceneMode, Vec2Model } from '../types';
 
@@ -29,8 +26,9 @@ export interface RuntimeSnapshot {
   undo: string[];
   redo: string[];
   trail: Vec2Model[];
-  linkViews: Record<string, LinkViewData>;
-  states: Record<string, BodyState>;
+  /** 帧派生视图：捕获时不再深拷贝，读档时容许缺失（恢复后会由 publishFrame 重新产出） */
+  linkViews?: Record<string, LinkViewData>;
+  states?: Record<string, BodyState>;
   time: number;
   recordedTime: number;
   timelineSpan: number;
@@ -46,29 +44,13 @@ export interface RuntimeSnapshot {
   speed: number;
   status: string;
   fbd: FbdSettings;
-  inspectorTab: 'props' | 'motion' | 'force';
+  inspectorTab: 'props' | 'motion' | 'force' | 'chart';
   selectedId: string | null;
   selectedCoordId: string | null;
   selectedVertex: number | null;
   coordTool: boolean;
   coordDraft: { origin: Vec2Model; rotation: number; moved: boolean } | null;
   viewport: RuntimeViewport;
-}
-
-export function bodyRuntimeStatesOf(frame: PhysicsSnapshot | null): Record<string, BodyRuntimeState> {
-  const out: Record<string, BodyRuntimeState> = {};
-  if (!frame) return out;
-  for (const [id, b] of Object.entries(frame.bodies ?? {})) {
-    out[id] = {
-      position: { ...b.position },
-      velocity: { ...b.velocity },
-      rotation: b.rotation,
-      angularVelocity: b.angularVelocity,
-      acceleration: { ...b.acceleration },
-      mass: b.mass,
-    };
-  }
-  return out;
 }
 
 /** 把当前运行时写回文档（不改动 revision / updatedAt，交给 Repository 与 AutoSaveManager） */
@@ -82,9 +64,10 @@ export function captureToDocument(doc: ExperimentDocument, rt: RuntimeSnapshot):
   next.physics.fixedDeltaTime = next.scene.world.fixedStep;
   next.physics.frictionEnabled = next.scene.entities.some((e) => Number(e.params?.friction ?? 0) > 0);
 
-  next.simulation.currentTime = rt.time;
-  next.simulation.status = rt.running ? 'running' : rt.engineIndex > 0 || rt.time > 1e-9 ? 'paused' : 'stopped';
-  next.simulation.bodyStates = bodyRuntimeStatesOf(rt.frame);
+  // 打开实验固定回到 t=0：运行时刻 / 末帧都不属于可恢复状态，写入只会制造死载荷
+  next.simulation.currentTime = 0;
+  next.simulation.status = 'stopped';
+  next.simulation.bodyStates = {};
 
   next.viewport = {
     zoom: rt.viewport.zoom,
@@ -114,24 +97,26 @@ export function captureToDocument(doc: ExperimentDocument, rt: RuntimeSnapshot):
   };
   next.runtime = {
     baseline: deepClone(rt.baseline),
-    simulationScene: rt.simulationScene ? deepClone(rt.simulationScene) : null,
-    engineIndex: rt.engineIndex,
-    frame: rt.frame ? deepClone(rt.frame) : null,
+    // 以下运行态字段加载时本来就不读：保持中性值，避免把整份 t=0 场景、步号、
+    // 轨迹和末帧一起写进每次自动保存 / 检查点（旧文件仍可正常读取）。
+    simulationScene: null,
+    engineIndex: 0,
     undo: [...rt.undo],
     redo: [...rt.redo],
-    trail: deepClone(rt.trail),
-    linkViews: deepClone(rt.linkViews),
-    states: deepClone(rt.states),
-    recordedTime: rt.recordedTime,
+    trail: [],
+    recordedTime: 0,
     timelineSpan: rt.timelineSpan,
-    scrubbing: rt.scrubbing,
-    // 文档永远以暂停态恢复，避免打开应用后实验偷偷运行
+    scrubbing: false,
     running: false,
   };
   return next;
 }
 
-/** 从文档还原运行时（状态为暂停；仿真位置靠确定性重放恢复） */
+/**
+ * 从文档还原运行时。
+ * 打开 / 切回一律回到 t=0：旧文件里的仿真时刻、末帧、t=0 关键场景、轨迹
+ * 都不再参与恢复，只保留场景、基线、撤销栈与显示 / UI 配置。
+ */
 export function documentToRuntime(doc: ExperimentDocument): RuntimeSnapshot {
   const ui = doc.ui;
   const fbd = deepClone(ui.fbd);
@@ -139,16 +124,16 @@ export function documentToRuntime(doc: ExperimentDocument): RuntimeSnapshot {
   return {
     scene: deepClone(doc.scene),
     baseline: deepClone(doc.runtime.baseline ?? doc.scene),
-    simulationScene: doc.runtime.simulationScene ? deepClone(doc.runtime.simulationScene) : null,
-    engineIndex: doc.runtime.engineIndex,
-    frame: doc.runtime.frame ? deepClone(doc.runtime.frame) : null,
-    undo: [...doc.runtime.undo],
-    redo: [...doc.runtime.redo],
-    trail: deepClone(doc.runtime.trail),
-    linkViews: deepClone(doc.runtime.linkViews),
-    states: deepClone(doc.runtime.states),
-    time: doc.simulation.currentTime,
-    recordedTime: doc.runtime.recordedTime,
+    simulationScene: null,
+    engineIndex: 0,
+    frame: null,
+    undo: [...(doc.runtime.undo ?? [])],
+    redo: [...(doc.runtime.redo ?? [])],
+    trail: [],
+    linkViews: {},
+    states: {},
+    time: 0,
+    recordedTime: 0,
     timelineSpan: doc.runtime.timelineSpan,
     scrubbing: false,
     running: false,

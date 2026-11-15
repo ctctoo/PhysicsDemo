@@ -1,7 +1,25 @@
 /* 冒烟测试：不启动浏览器，直接驱动 store 验证暂停 / 单步 / 时间轴 / 受力快照 / 矢量缩放无关性 */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { state, play, pause, tick, stepOnce, seekToTime, endScrub, toggleAnalysis, inspectEntity, reset } from '../src/store';
+import {
+  state,
+  play,
+  pause,
+  tick,
+  stepOnce,
+  seekToTime,
+  endScrub,
+  toggleAnalysis,
+  inspectEntity,
+  reset,
+  rebuild,
+  addEntity,
+  undo,
+  renderRevision,
+  updateWorld,
+  setSmooth,
+  pick,
+} from '../src/store';
 import { screenArrowDelta, velocityArrowPixels, effectiveScale, MAX_ARROW_PX } from '../src/analysis';
 
 const assert = (ok: boolean, msg: string) => {
@@ -39,6 +57,18 @@ for (let i = 0; i < 30; i += 1) tick(1 / 60);
 assert(JSON.stringify(state.frame!.bodies[first.id]) === frozen, '暂停后世界与受力数据完全冻结');
 assert(state.time === tRun, '暂停后仿真时间不变');
 
+// 冻结态（有过仿真）所有改场景入口统一拒绝：键盘、面板、组件库共用同一守卫
+const frozenCount = state.scene.entities.length;
+const frozenGravity = state.scene.world.gravity;
+const frozenSmooth = state.smooth;
+addEntity('wall');
+updateWorld('gravity', 3);
+setSmooth(!frozenSmooth);
+assert(state.scene.entities.length === frozenCount, '冻结态拒绝添加组件');
+assert(state.scene.world.gravity === frozenGravity, '冻结态拒绝修改重力');
+assert(state.smooth === frozenSmooth, '冻结态拒绝切换光滑模式');
+assert(state.status.includes('重置'), '冻结态编辑会提示先重置回编辑态');
+
 const before = state.frame!.index;
 stepOnce();
 assert(state.frame!.index === before + 1, '单步前进恰好一个物理步长');
@@ -72,6 +102,28 @@ assert(JSON.stringify(state.frame!.bodies[first.id]) === reference, '回退再�
 reset();
 assert(!state.running && state.time === 0, '重置回到 t=0');
 assert(state.frame!.bodies[first.id].forces.length > 0, '重置后受力数据依然可读');
+
+/* ---------------- 重置语义 / 渲染失效信号 ---------------- */
+const baseCount = state.scene.entities.length;
+addEntity('wall');
+const withWall = state.scene.entities.length;
+reset();
+assert(state.scene.entities.length === withWall, '重置是「回到 t=0 的编辑态」，不会丢掉已提交的组件');
+assert(state.time === 0 && !state.running, '重置后停在 t=0 且不自动播放');
+
+// 未提交的改动（没有走 touch）在重置时被丢弃，而且这次重置本身可以撤销
+state.scene.entities.push({ ...state.scene.entities[0], id: 'ghost-entity', x: 99 });
+reset();
+assert(state.scene.entities.length === withWall, '重置丢弃未提交的改动');
+undo();
+assert(state.scene.entities.length === withWall + 1, '重置可撤销：误按 R 不会丢掉编辑');
+undo();
+assert(state.scene.entities.length === baseCount, '继续撤销可移除刚添加的组件');
+
+const revIdle = renderRevision();
+assert(renderRevision() === revIdle, '空闲时渲染版本号保持不变（脏渲染的前提）');
+rebuild();
+assert(renderRevision() > revIdle, '重建并发布帧后渲染版本号推进');
 
 /* ---------------- 矢量箭头缩放无关性 ---------------- */
 const force = { x: 19.6, y: 0 };
@@ -115,5 +167,27 @@ const fbdCode = codeBetween('function fbdArrow', 'function draw()');
 const vecCode = codeBetween('function drawVectors', 'function drawTrail');
 assert(fbdCode.length > 0 && !withoutComments(fbdCode).includes('cam.scale'), '受力箭头绘制路径不引用 cam.scale');
 assert(vecCode.length > 0 && !withoutComments(vecCode).includes('cam.scale'), '速度箭头绘制路径不引用 cam.scale');
+
+// 结构性守卫：合并后的碰撞事件只能挂在发布副本上；一旦回写时间轴快照，
+// 回拖到该帧会把后续物理步的碰撞一起重播
+const storeSrc = readFileSync(join(__dirname, '..', 'src', 'store.ts'), 'utf8');
+assert(
+  !/timeline\.last\(\)[^;\n]*\.impacts\s*=/.test(withoutComments(storeSrc)) &&
+    !/lastFrame\.impacts\s*=/.test(withoutComments(storeSrc)),
+  '碰撞事件不回写时间轴快照（只进入本次发布帧）'
+);
+
+/* ---------------- 单摆：摆球刚体挂在 #bob，命中测试必须按帧位置 ---------------- */
+addEntity('pendulum');
+const pendulum = state.scene.entities[state.scene.entities.length - 1];
+assert(pendulum.type === 'pendulum', '已添加单摆组件');
+rebuild();
+play();
+for (let i = 0; i < 60; i += 1) tick(1 / 60);
+pause();
+const bob = state.states[`${pendulum.id}#bob`];
+assert(!!bob, '单摆摆球有独立帧状态');
+const hit = pick({ x: bob.x, y: bob.y }, 12, 50);
+assert(hit?.id === pendulum.id, '点击运行中的摆球能选中单摆');
 
 console.log('\n冒烟测试全部通过');

@@ -5,10 +5,12 @@
 import {
   createBlankDocument,
   deepClone,
+  documentFromLegacyScene,
   duplicateDocument,
 } from '../document/DocumentFactory';
 import type { ExperimentDocument, SaveReason } from '../document/ExperimentDocument';
 import type { DocumentRepository } from '../persistence/DocumentRepository';
+import type { PhysicsTemplate } from '../templates';
 
 export class DocumentManager {
   private docs = new Map<string, ExperimentDocument>();
@@ -44,6 +46,13 @@ export class DocumentManager {
   createCopy(source: ExperimentDocument, title?: string): ExperimentDocument {
     // 复制品重新生成所有 ID、清空历史与仿真状态，绝不共享对象引用
     const doc = duplicateDocument(deepClone(source), title);
+    this.set(doc);
+    return doc;
+  }
+
+  createFromTemplate(tpl: PhysicsTemplate): ExperimentDocument {
+    // 模板每次 build 都重新生成 ID，再走与「导入旧场景」相同的文档化路径
+    const doc = documentFromLegacyScene(tpl.build(), tpl.name);
     this.set(doc);
     return doc;
   }

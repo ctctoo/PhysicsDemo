@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import DocumentTab from './DocumentTab.vue';
 import NewDocumentMenu from './NewDocumentMenu.vue';
 import SaveStatus from './SaveStatus.vue';
+import { isTypingTarget } from '../keyboard';
 import { workspace } from '../workspace/WorkspaceManager';
 import { safeFileName } from '../document/DocumentSerializer';
 
 const view = workspace.view;
 const ctxId = computed(() => view.contextMenu?.tabId ?? '');
+const tabsEl = ref<HTMLDivElement | null>(null);
 let dragFrom = -1;
 
 function closeMenus(): void {
@@ -30,7 +32,12 @@ onBeforeUnmount(() => {
 
 function openContext(payload: { id: string; x: number; y: number }): void {
   view.newMenuOpen = false;
-  view.contextMenu = { tabId: payload.id, x: payload.x, y: payload.y };
+  // 菜单是 position:fixed，靠近右/下边缘时要往回收，否则会被视口裁掉
+  const w = 208;
+  const h = 232;
+  const x = Math.max(4, Math.min(payload.x, window.innerWidth - w - 4));
+  const y = Math.max(4, Math.min(payload.y, window.innerHeight - h - 4));
+  view.contextMenu = { tabId: payload.id, x, y };
 }
 
 function beginRename(id: string): void {
@@ -71,12 +78,47 @@ function onDrop(index: number): void {
   if (dragFrom >= 0) workspace.reorder(dragFrom, index);
   dragFrom = -1;
 }
+
+/** 拖拽被 Esc / 系统手势中断时不会触发 drop，必须单独清理，否则下次 drop 会错序 */
+function onDragEnd(): void {
+  dragFrom = -1;
+}
+
+function focusTab(id: string): void {
+  void nextTick(() => {
+    const el = tabsEl.value?.querySelector<HTMLElement>(`[data-tab-id="${CSS.escape(id)}"]`);
+    el?.focus();
+  });
+}
+
+/**
+ * roving tabindex：整组标签只让活动标签进入 Tab 序列，
+ * 组内用左右键切换，和 VS Code / 浏览器标签的键盘习惯一致。
+ */
+function onTabsKey(ev: KeyboardEvent): void {
+  const tabs = view.tabs;
+  if (!tabs.length) return;
+  // 标签内可能正在重命名：输入框里的方向键属于文本编辑
+  if (isTypingTarget(ev.target)) return;
+  const current = Math.max(0, tabs.findIndex((t) => t.id === view.activeId));
+  let next = -1;
+  if (ev.key === 'ArrowRight') next = (current + 1) % tabs.length;
+  else if (ev.key === 'ArrowLeft') next = (current - 1 + tabs.length) % tabs.length;
+  else if (ev.key === 'Home') next = 0;
+  else if (ev.key === 'End') next = tabs.length - 1;
+  if (next < 0) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const target = tabs[next];
+  void workspace.activate(target.id);
+  focusTab(target.id);
+}
 </script>
 
 <template>
   <div class="tabbar">
     <div class="tabs-scroll">
-      <div class="tabs">
+      <div ref="tabsEl" class="tabs" role="tablist" aria-label="实验标签" @keydown="onTabsKey">
         <DocumentTab
           v-for="(tab, i) in view.tabs"
           :key="tab.id"
@@ -90,6 +132,7 @@ function onDrop(index: number): void {
           @rename="workspace.rename($event.id, $event.title)"
           @cancel-rename="view.renameId = null"
           @dragstart="dragFrom = $event"
+          @dragend="onDragEnd"
           @drop="onDrop"
         />
       </div>
@@ -105,6 +148,7 @@ function onDrop(index: number): void {
         :open="view.newMenuOpen"
         @blank="workspace.createBlank()"
         @copy="workspace.createCopy()"
+        @template="workspace.createFromTemplate($event)"
         @close="view.newMenuOpen = false"
       />
     </div>
@@ -114,16 +158,19 @@ function onDrop(index: number): void {
     <div
       v-if="view.contextMenu"
       class="ctx-menu"
+      role="menu"
+      aria-label="标签操作"
       :style="{ left: `${view.contextMenu.x}px`, top: `${view.contextMenu.y}px` }"
       @click.stop
+      @keydown.esc.stop.prevent="view.contextMenu = null"
     >
-      <button @click="beginRename(ctxId)">重命名</button>
-      <button @click="copyTab(ctxId)">复制实验</button>
-      <button @click="saveTab(ctxId)">保存当前实验</button>
-      <button @click="locateFile(ctxId)">在文件管理器中定位</button>
+      <button role="menuitem" @click="beginRename(ctxId)">重命名</button>
+      <button role="menuitem" @click="copyTab(ctxId)">复制实验</button>
+      <button role="menuitem" @click="saveTab(ctxId)">保存当前实验</button>
+      <button role="menuitem" @click="locateFile(ctxId)">在文件管理器中定位</button>
       <div class="ctx-sep"></div>
-      <button @click="workspace.closeTab(ctxId); view.contextMenu = null">关闭当前标签</button>
-      <button @click="workspace.closeOthers(ctxId); view.contextMenu = null">关闭其他标签</button>
+      <button role="menuitem" @click="workspace.closeTab(ctxId); view.contextMenu = null">关闭当前标签</button>
+      <button role="menuitem" @click="workspace.closeOthers(ctxId); view.contextMenu = null">关闭其他标签</button>
       <div class="ctx-tip">关闭标签不会删除磁盘上的实验文件</div>
     </div>
   </div>

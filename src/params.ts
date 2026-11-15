@@ -21,6 +21,11 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
   arc: BLUEPRINT_BY_TYPE.arc.fields,
   valley: BLUEPRINT_BY_TYPE.valley.fields,
   rough: BLUEPRINT_BY_TYPE.rough.fields,
+  parabola: BLUEPRINT_BY_TYPE.parabola.fields,
+  stairs: BLUEPRINT_BY_TYPE.stairs.fields,
+  bumper: BLUEPRINT_BY_TYPE.bumper.fields,
+  pendulum: BLUEPRINT_BY_TYPE.pendulum.fields,
+  efield: BLUEPRINT_BY_TYPE.efield.fields,
   track: [
     {
       key: 'friction',
@@ -67,7 +72,7 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
       min: 0.1,
       max: 3,
       step: 0.05,
-      hint: '质点模式下碰撞体是直径＝高度的圆盘，长度只影响外观与叠放',
+      hint: '碰撞体是与画面一致的「长度 × 高度」矩形',
       mode: SENIOR,
     },
     { key: 'height', label: '高度', unit: 'm', kind: 'number', min: 0.1, max: 3, step: 0.05, mode: SENIOR },
@@ -92,6 +97,17 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
       step: 0.01,
       mode: SENIOR,
       hint: '0＝不反弹，1＝完全弹性；反弹高度 h′＝e²h。撞固定面用这个值，两物相撞取较大者',
+    },
+    {
+      key: 'charge',
+      label: '电荷量',
+      unit: 'C',
+      kind: 'number',
+      min: -1,
+      max: 1,
+      step: 0.01,
+      hint: '只有电磁场区域内的带电体才受场力：F = qE（正电荷沿电场方向受力），磁场中做圆周运动',
+      mode: SENIOR,
     },
   ],
   ball: [
@@ -127,6 +143,17 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
       step: 0.01,
       mode: SENIOR,
       hint: '0＝不反弹，1＝完全弹性；反弹高度 h′＝e²h。撞固定面用这个值，两物相撞取较大者',
+    },
+    {
+      key: 'charge',
+      label: '电荷量',
+      unit: 'C',
+      kind: 'number',
+      min: -1,
+      max: 1,
+      step: 0.01,
+      hint: '只有电磁场区域内的带电体才受场力：F = qE（正电荷沿电场方向受力），磁场中做圆周运动',
+      mode: SENIOR,
     },
   ],
   wall: [
@@ -185,7 +212,7 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
       min: 1,
       max: 300,
       step: 1,
-      hint: '两端自动吸附最近的物体；T = 2π√(m/k)',
+      hint: '两端可在下方「两端连接」里分别设为固定或跟随某个物体，也可以直接在画布上拖动端点；T = 2π√(m/k)',
       mode: BOTH,
     },
     { key: 'damping', label: '阻尼比', kind: 'number', min: 0, max: 1, step: 0.02, mode: SENIOR },
@@ -212,12 +239,37 @@ export function visibleFields(type: EntityType, mode: SceneMode): ParamField[] {
   return PARAM_SCHEMA[type].filter((f) => mode === 'senior' || f.mode === 'junior');
 }
 
+/**
+ * 参数取值范围的唯一来源。
+ * 输入框与滑杆共用同一份 min/max：写入端（store）裁剪一次，显示端就不会出现
+ * 「数字框 999、滑杆停在最大值」这种自相矛盾的状态。
+ */
+export function clampParam(type: EntityType, key: string, value: number): number {
+  if (!Number.isFinite(value)) return value;
+  const field = PARAM_SCHEMA[type].find((f) => f.key === key);
+  if (!field || field.kind !== 'number') return value;
+  const min = typeof field.min === 'number' ? field.min : -Infinity;
+  const max = typeof field.max === 'number' ? field.max : Infinity;
+  return Math.min(max, Math.max(min, value));
+}
+
+export function paramRange(type: EntityType, key: string): { min: number; max: number } | null {
+  const field = PARAM_SCHEMA[type].find((f) => f.key === key);
+  if (!field || field.kind !== 'number') return null;
+  return {
+    min: typeof field.min === 'number' ? field.min : -Infinity,
+    max: typeof field.max === 'number' ? field.max : Infinity,
+  };
+}
+
 export const ENTITY_LABEL: Record<EntityType, string> = {
   track: '轨道',
   ring: '圆环',
   arc: '半圆环',
   valley: 'V 形谷',
   rough: '粗糙段',
+  parabola: '抛物线轨',
+  stairs: '台阶',
   block: '滑块',
   ball: '小球',
   wall: '挡板',
@@ -226,4 +278,7 @@ export const ENTITY_LABEL: Record<EntityType, string> = {
   spring: '弹簧',
   rope: '绳',
   belt: '传送带',
+  bumper: '弹性缓冲垫',
+  pendulum: '单摆',
+  efield: '电磁场',
 };

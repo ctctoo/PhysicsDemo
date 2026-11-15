@@ -36,7 +36,7 @@ const spec: ArcSpec = { radius: R, sweep: 180, opening: 'up', wall: 'inner', sam
 /* ---------------- 1. 蓝图结构 ---------------- */
 {
   const existing = new Set(Object.keys(ENTITY_LABEL));
-  const integrated = new Set(['arc', 'valley', 'rough']);
+  const integrated = new Set(['arc', 'valley', 'rough', 'parabola', 'stairs', 'bumper', 'pendulum', 'efield']);
   const seen = new Set<string>();
   for (const bp of BLUEPRINTS) {
     check(`蓝图结构完整：${bp.label}`, validateBlueprint(bp).length === 0, validateBlueprint(bp).join('; '));
@@ -45,10 +45,11 @@ const spec: ArcSpec = { radius: R, sweep: 180, opening: 'up', wall: 'inner', sam
     seen.add(bp.type);
     check(`${bp.label} 有集成清单与验收公式`, bp.integration.length >= 2 && bp.acceptance.length >= 2);
   }
-  check('蓝图总数 = 9', BLUEPRINTS.length === 9, String(BLUEPRINTS.length));
+  check('蓝图总数 = 10', BLUEPRINTS.length === 10, String(BLUEPRINTS.length));
   check('索引与清单一致', Object.keys(BLUEPRINT_BY_TYPE).length === BLUEPRINTS.length);
-  check('P0 阶段全部只需既有物理通路', BLUEPRINTS.filter((b) => b.stage === 'P0')
-    .every((b) => ['static-chain', 'analytic-bead'].includes(b.strategy)));
+  const STRATEGIES = new Set(['static-chain', 'static-box', 'analytic-bead', 'constraint', 'dynamic-body', 'none']);
+  check('每个蓝图都声明了已知的物理接入策略', BLUEPRINTS.every((b) => STRATEGIES.has(b.strategy)));
+  check('未接入类型只剩 P2 阶段', BLUEPRINTS.filter((b) => !integrated.has(b.type)).every((b) => b.stage === 'P2'));
 }
 
 /* ---------------- 2. 半圆环几何 ---------------- */
@@ -130,6 +131,15 @@ const spec: ArcSpec = { radius: R, sweep: 180, opening: 'up', wall: 'inner', sam
 
   const pulley = by.pulley.geometry(by.pulley.defaults, 0, 0);
   check('滑轮采样点都在半径上', pulley.every((p) => near(Math.hypot(p.x, p.y), Number(by.pulley.defaults.radius), 1e-9)));
+
+  const bump = by.bumper.geometry(by.bumper.defaults, 2, 3);
+  const bw = Math.max(...bump.map((p) => p.x)) - Math.min(...bump.map((p) => p.x));
+  const bh = Math.max(...bump.map((p) => p.y)) - Math.min(...bump.map((p) => p.y));
+  check('缓冲垫尺寸 = 厚×高', near(bw, Number(by.bumper.defaults.thickness)) && near(bh, Number(by.bumper.defaults.height)));
+
+  const field = by.efield.geometry(by.efield.defaults, 1, 2);
+  const fw = Math.max(...field.map((p) => p.x)) - Math.min(...field.map((p) => p.x));
+  check('电磁场区域尺寸 = 宽×高', near(fw, Number(by.efield.defaults.width)) && field.length === 4);
 }
 
 /* ---------------- 5. 引擎级：半圆环解析约束确实接入 ---------------- */

@@ -5,7 +5,12 @@ import { endScrub, fixedStep, seekToTime, selectedBody, state, stepOnce, toggleP
 const rail = ref<HTMLDivElement | null>(null);
 let dragging = false;
 
-const progress = computed(() => Math.min(100, (state.time / state.timelineSpan) * 100));
+/** timelineSpan 恒 ≥ 10，但除零保护仍然必要：读档异常时不能把样式写成 NaN% */
+const progress = computed(() => {
+  const span = state.timelineSpan > 0 ? state.timelineSpan : 0;
+  if (!span) return 0;
+  return Math.max(0, Math.min(100, (state.time / span) * 100));
+});
 const body = computed(() => selectedBody());
 
 const reading = computed(() => {
@@ -49,6 +54,17 @@ function onUp(ev: PointerEvent): void {
 function stepBack(): void {
   seekToTime(Math.max(0, state.time - fixedStep()), true);
 }
+
+function onRailKey(ev: KeyboardEvent): void {
+  if (ev.key === 'ArrowLeft') stepBack();
+  else if (ev.key === 'ArrowRight') stepOnce();
+  else if (ev.key === 'Home') seekToTime(0, true);
+  else if (ev.key === 'End') seekToTime(state.recordedTime, true);
+  else return;
+  // 必须阻断冒泡：否则同一次方向键还会触发全局「微调选中物体」
+  ev.preventDefault();
+  ev.stopPropagation();
+}
 </script>
 
 <template>
@@ -56,11 +72,28 @@ function stepBack(): void {
     <span class="tag">时间轴</span>
 
     <div class="transport">
-      <button class="tbtn primary" :title="state.running ? '暂停 (Space)' : '播放 (Space)'" @click="togglePlay">
+      <button
+        class="tbtn primary"
+        :aria-label="state.running ? '暂停仿真' : '播放仿真'"
+        :title="state.running ? '暂停 (Space)' : '播放 (Space)'"
+        @click="togglePlay"
+      >
         {{ state.running ? '❚❚' : '▶' }}
       </button>
-      <button class="tbtn" title="后退一个物理步长" @click="stepBack">‹</button>
-      <button class="tbtn" title="单步：前进一个物理步长 (.)" @click="stepOnce">›</button>
+      <button
+        class="tbtn"
+        :disabled="state.running"
+        :title="state.running ? '运行中无法后退，请先暂停' : '后退一个物理步长'"
+        aria-label="后退一个物理步长"
+        @click="stepBack"
+      >‹</button>
+      <button
+        class="tbtn"
+        :disabled="state.running"
+        :title="state.running ? '运行中无法单步，请先暂停' : '单步：前进一个物理步长 (.)'"
+        aria-label="前进一个物理步长"
+        @click="stepOnce"
+      >›</button>
     </div>
 
     <div class="track">
@@ -73,15 +106,15 @@ function stepBack(): void {
         role="slider"
         :aria-valuemin="0"
         :aria-valuemax="state.timelineSpan"
-        :aria-valuenow="state.time"
-        aria-label="仿真时间"
+        :aria-valuenow="Number(state.time.toFixed(3))"
+        :aria-valuetext="`${state.time.toFixed(3)} 秒，共录制 ${state.recordedTime.toFixed(3)} 秒`"
+        aria-label="仿真时间（左右方向键单步，Home/End 跳到首尾）"
         tabindex="0"
         @pointerdown="onDown"
         @pointermove="onMove"
         @pointerup="onUp"
         @pointercancel="onUp"
-        @keydown.left.prevent="stepBack"
-        @keydown.right.prevent="stepOnce"
+        @keydown="onRailKey"
       >
         <div class="fill" :style="{ width: progress + '%' }"></div>
         <div class="head" :style="{ left: progress + '%' }"></div>
@@ -93,8 +126,8 @@ function stepBack(): void {
       <span class="badge" :class="{ paused: !state.running }">{{ state.scrubbing ? '预览中' : state.running ? '运行中' : '已暂停' }}</span>
       <template v-if="reading">
         <span class="v">v {{ reading.v.toFixed(2) }} m/s</span>
-        <span class="v">ΣF {{ reading.net.toFixed(2) }} N</span>
-        <span class="v">E机 {{ reading.sum.toFixed(2) }} J</span>
+        <span class="v opt" :title="`合力 ΣF ${reading.net.toFixed(2)} N`">ΣF {{ reading.net.toFixed(2) }} N</span>
+        <span class="v opt" :title="`机械能 E机 ${reading.sum.toFixed(2)} J`">E机 {{ reading.sum.toFixed(2) }} J</span>
       </template>
       <span v-else class="none">选中物体查看读数</span>
     </div>
@@ -149,6 +182,17 @@ function stepBack(): void {
   background: var(--accent-soft);
   border-color: #b5d4f4;
   color: var(--accent);
+}
+
+/* 运行中单步不可用：明确置灰，不要点了才「静默暂停」 */
+.tbtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.tbtn:disabled:hover {
+  border-color: var(--line-strong);
+  color: var(--text-2);
 }
 
 .track {
@@ -245,8 +289,9 @@ function stepBack(): void {
   font-size: 11px;
 }
 
+/* 窄屏优先保留速度；合力与机械能收起但保留 tooltip，避免长期看不到取值 */
 @media (max-width: 1280px) {
-  .readout .v:nth-last-child(-n + 2) {
+  .readout .opt {
     display: none;
   }
 }

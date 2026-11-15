@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { state, selectedBody, selectedEntity } from '../store';
+import { markDirty, state, selectedBody, selectedEntity } from '../store';
 import { resolveFrame, decompose, effectiveScale, fmtAngle, fmtSigned, dominantContactLabel, MAX_ARROW_PX } from '../analysis';
 import { vlen, FORCE_META } from '../physics-state';
 import type { AppliedForce, CoordKind, FbdView } from '../physics-state';
@@ -38,22 +38,39 @@ const coords: { key: CoordKind; label: string }[] = [
   { key: 'radial', label: '径向 / 切向' },
 ];
 
+/**
+ * 面板上的开关是直接写 state.fbd 的（v-model），不走 setDisplayFlag：
+ * 画布靠 watch 重绘没问题，但这些配置不会触发脏标记 → 下次保存丢配置。
+ * 所有控件在 change 时统一补一次标脏。
+ */
+function persistFbd(): void {
+  markDirty('display');
+}
+
 function chooseView(key: FbdView): void {
   state.fbd.view = key;
   if (key === 'decompose' && !state.fbd.selectedForceId && forces.value.length) {
     state.fbd.selectedForceId = forces.value[0].id;
   }
+  persistFbd();
 }
 
 function chooseForce(id: string): void {
   state.fbd.selectedForceId = id;
   state.fbd.view = 'decompose';
   state.fbd.showComponents = true;
+  persistFbd();
 }
 
 function setShowValues(v: boolean): void {
   state.fbd.showValues = v;
   state.fbd.showLabels = v;
+  persistFbd();
+}
+
+function setCoord(v: string): void {
+  state.fbd.coord = v as CoordKind;
+  persistFbd();
 }
 
 const n = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '—');
@@ -82,6 +99,7 @@ const n = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '—');
           v-for="v in views"
           :key="v.key"
           :class="['seg3-btn', { on: state.fbd.view === v.key }]"
+          :aria-pressed="state.fbd.view === v.key"
           :title="v.title"
           @click="chooseView(v.key)"
         >{{ v.label }}</button>
@@ -117,7 +135,7 @@ const n = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '—');
       <div class="fp-group">力的分解</div>
       <div class="coord-row">
         <span>坐标系</span>
-        <select :value="state.fbd.coord" @change="state.fbd.coord = ($event.target as HTMLSelectElement).value as CoordKind">
+        <select :value="state.fbd.coord" aria-label="受力分解使用的坐标系" @change="setCoord(($event.target as HTMLSelectElement).value)">
           <option v-for="c in coords" :key="c.key" :value="c.key">{{ c.label }}</option>
         </select>
       </div>
@@ -157,15 +175,15 @@ const n = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '—');
       </div>
 
       <div class="fp-group">画布显示</div>
-      <label class="sw"><input type="checkbox" v-model="state.fbd.showAllForces" /><span>显示全部力</span></label>
-      <label class="sw"><input type="checkbox" v-model="state.fbd.showNet" /><span>显示合力</span></label>
-      <label class="sw"><input type="checkbox" v-model="state.fbd.showComponents" /><span>显示力的分解</span></label>
-      <label class="sw"><input type="checkbox" v-model="state.fbd.showAxes" /><span>显示切向与法向坐标系</span></label>
+      <label class="sw"><input type="checkbox" v-model="state.fbd.showAllForces" @change="persistFbd" /><span>显示全部力</span></label>
+      <label class="sw"><input type="checkbox" v-model="state.fbd.showNet" @change="persistFbd" /><span>显示合力</span></label>
+      <label class="sw"><input type="checkbox" v-model="state.fbd.showComponents" @change="persistFbd" /><span>显示力的分解</span></label>
+      <label class="sw"><input type="checkbox" v-model="state.fbd.showAxes" @change="persistFbd" /><span>显示切向与法向坐标系</span></label>
       <label class="sw">
         <input type="checkbox" :checked="state.fbd.showValues" @change="setShowValues(($event.target as HTMLInputElement).checked)" />
         <span>显示力的数值与角度</span>
       </label>
-      <label class="sw"><input type="checkbox" v-model="state.fbd.autoScale" /><span>矢量比例：自动</span></label>
+      <label class="sw"><input type="checkbox" v-model="state.fbd.autoScale" @change="persistFbd" /><span>矢量比例：自动</span></label>
       <div class="scale-row">
         <input
           type="range"
@@ -173,10 +191,14 @@ const n = (v: number, d = 2) => (Number.isFinite(v) ? v.toFixed(d) : '—');
           max="24"
           step="0.2"
           :disabled="state.fbd.autoScale"
+          :aria-label="state.fbd.autoScale ? '矢量比例（自动模式下不可调，取消上面的自动勾选后可手动设置）' : '矢量比例，每牛顿多少像素'"
           v-model.number="state.fbd.vectorScale"
+          @change="persistFbd"
         />
         <span>{{ n(scaleNow, 1) }}<small> px/N{{ state.fbd.autoScale ? ' · 自动' : '' }}</small></span>
       </div>
+      <!-- 禁用原因就地说明：原来只有滑杆置灰，原因藏在下方长文里 -->
+      <div v-if="state.fbd.autoScale" class="fp-note">自动比例已开启：取消上面「矢量比例：自动」后即可手动调整 px/N。</div>
       <div class="fp-note">
         矢量比例以「屏幕像素 / 牛顿」为单位，与物理世界的米→像素比例完全独立：缩放画布只改变箭头起点，长度不变。
         超过 {{ MAX_ARROW_PX }} px 上限时整体按比例缩短（各力之间的长度比保持不变）。

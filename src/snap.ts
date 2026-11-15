@@ -1,5 +1,6 @@
 import type { Entity, Scene, Vec2Model } from './types';
 import { blueprintPoints, inclineEnds, linkEnds, num } from './scene';
+import { isSurfaceBlueprint } from './extra-components';
 
 export type SnapKind = 'endpoint' | 'surface' | 'align' | 'grid';
 
@@ -65,6 +66,8 @@ export function collectTargets(scene: Scene, excludeId: string, paths: Vec2Model
       segments.push({ a, b });
     } else if (e.type === 'ground') {
       const w = num(e, 'width', 18) / 2;
+      // 左右两端也是画面上的边缘，能和半圆环/轨道端头对上
+      endpoints.push({ x: e.x - w, y: e.y }, { x: e.x + w, y: e.y });
       segments.push({ a: { x: e.x - w, y: e.y }, b: { x: e.x + w, y: e.y } });
     } else if (e.type === 'block') {
       // 顶面可站人：让"把滑块叠到木板上"能精确落位
@@ -77,16 +80,20 @@ export function collectTargets(scene: Scene, excludeId: string, paths: Vec2Model
       segments.push({ a: { x: e.x - t, y: e.y + h }, b: { x: e.x + t, y: e.y + h } });
     } else if (e.type === 'belt') {
       const len = num(e, 'length', 4);
+      endpoints.push({ x: e.x, y: e.y }, { x: e.x + len, y: e.y });
       segments.push({ a: { x: e.x, y: e.y }, b: { x: e.x + len, y: e.y } });
     }
 
-    // 蓝图型组件（半圆环 / V 形谷 / 粗糙段）：端点与表面都可作为吸附目标，
+    // 蓝图型表面组件（半圆环 / V 形谷 / 粗糙段 / 抛物线轨 / 台阶）：端点与表面都可作为吸附目标，
     // 否则拖组件到新表面上不会对齐，弹簧端点也挂不上去。
-    const bpPts = blueprintPoints(e);
-    if (bpPts && bpPts.length >= 2) {
-      endpoints.push(bpPts[0], bpPts[bpPts.length - 1]);
-      for (let i = 0; i < bpPts.length - 1; i += 1) {
-        segments.push({ a: bpPts[i], b: bpPts[i + 1] });
+    // 场区与单摆不是可站立表面，不参与吸附。
+    if (isSurfaceBlueprint(e.type)) {
+      const bpPts = blueprintPoints(e);
+      if (bpPts && bpPts.length >= 2) {
+        endpoints.push(bpPts[0], bpPts[bpPts.length - 1]);
+        for (let i = 0; i < bpPts.length - 1; i += 1) {
+          segments.push({ a: bpPts[i], b: bpPts[i + 1] });
+        }
       }
     }
   }
@@ -258,17 +265,21 @@ export function snapPoint(ctx: SnapContext, p: Vec2Model): SnapResult {
 
 /**
  * 整体拖拽：
- * 轨道 → 端点吸附（拼轨道）；
+ * 轨道 / 蓝图组件 → 端点对端点（拼轨道、对齐半圆环边缘）；
  * 其他组件 → 底面贴轨道/斜面/地面（surface）→ 与其他组件中心对齐（align）→ 网格。
+ *
+ * `anchors` 用来表达「不带 points 但有关键边缘」的组件（半圆环 / V 形谷 / 粗糙段 / 斜面）：
+ * 它们的开口两端就是画面上看到的边缘，拖整块时应能吸到别的端点或表面上。
  */
 export function snapEntity(
   ctx: SnapContext,
   want: Vec2Model,
-  opts: { points?: Vec2Model[] | null; halfHeight?: number } = {}
+  opts: { points?: Vec2Model[] | null; anchors?: Vec2Model[] | null; halfHeight?: number } = {}
 ): SnapResult {
   if (!ctx.enabled) return EMPTY_SNAP;
 
-  const probe = opts.points?.length ? opts.points[0] : want;
+  const anchors = opts.anchors?.length ? opts.anchors : null;
+  const probe = opts.points?.length ? opts.points[0] : anchors ? anchors[0] : want;
   const hold = keepHysteresis(ctx, probe);
   if (hold) return hold;
 
@@ -283,6 +294,44 @@ export function snapEntity(
     }
     if (best && best.d <= pxToWorld(PX.endpoint, ctx.scale)) {
       return { dx: best.dx, dy: best.dy, kind: 'endpoint', marker: { ...best.point }, guideX: null, guideY: null };
+    }
+  } else if (anchors) {
+    // 1b) 蓝图组件：边缘端点先找别的端点
+    let best: { d: number; from: Vec2Model; point: Vec2Model } | null = null;
+    for (const p of anchors) {
+      for (const q of ctx.targets.endpoints) {
+        const d = dist(p, q);
+        if (!best || d < best.d) best = { d, from: p, point: q };
+      }
+    }
+    if (best && best.d <= pxToWorld(PX.endpoint, ctx.scale)) {
+      return {
+        dx: best.point.x - best.from.x,
+        dy: best.point.y - best.from.y,
+        kind: 'endpoint',
+        marker: { ...best.point },
+        guideX: null,
+        guideY: null,
+      };
+    }
+
+    // 1c) 找不到端点就贴到目标表面（边缘贴轨道/地面/斜面）
+    let near: { d: number; from: Vec2Model; point: Vec2Model } | null = null;
+    for (const p of anchors) {
+      for (const s of ctx.targets.segments) {
+        const c = closestOnSegment(p, s);
+        if (!near || c.dist < near.d) near = { d: c.dist, from: p, point: c.point };
+      }
+    }
+    if (near && near.d <= pxToWorld(PX.surface, ctx.scale)) {
+      return {
+        dx: near.point.x - near.from.x,
+        dy: near.point.y - near.from.y,
+        kind: 'surface',
+        marker: { ...near.point },
+        guideX: null,
+        guideY: null,
+      };
     }
   } else {
     // 2) 底面贴表面

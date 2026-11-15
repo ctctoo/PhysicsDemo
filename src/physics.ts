@@ -1,8 +1,8 @@
 import { World, Vec2, Box, Circle, Chain, DistanceJoint, RopeJoint, Settings } from 'planck';
 import type { BodyState, Entity, Scene, Vec2Model } from './types';
-import { linkEnds, nearestPointOnEntity, num, str, bool } from './scene';
+import { linkEnds, nearestPointOnEntity, num, str, bool, hasExplicitEnds, endBodyId, pendulumEnds, pendulumBobId } from './scene';
 import { resolvePaths } from './paths';
-import { arcStartAngle } from './extra-components';
+import { arcPoints, arcStartAngle } from './extra-components';
 import type { ArcOpening } from './extra-components';
 import { radians } from './coordinates';
 import { bodyTag, effectiveFriction, effectiveRestitution, surfaceTag } from './collision';
@@ -25,6 +25,19 @@ import {
 type LinkKind = 'spring' | 'rope';
 type AttachKind = 'body' | 'surface' | 'world';
 
+/**
+ * 碰撞过滤位。
+ *
+ * 半圆环/圆环平时走解析约束（Bead），没有实体碰撞面；但被绳/弹簧连着的物体
+ * 不能交给解析约束——它会把这具刚体设成 kinematic，绳关节和弹簧力全部失效，
+ * 绳子会被画面拉到远超设定长度。这类物体改走真实碰撞面，
+ * 过滤位保证只有它们会与圆环外壳接触，普通物体仍是原来的解析模型。
+ */
+const CAT_DEFAULT = 0x0001;
+const CAT_LINKED = 0x0002;
+/** 整圆实体壳：普通物体与它碰撞，解析质点通过过滤位明确排除，避免双重约束 */
+const CAT_RING = 0x0004;
+
 interface LinkEnd {
   body: any | null;
   bodyId: string | null;
@@ -35,6 +48,8 @@ interface LinkEnd {
   /** 当前世界坐标，随所连刚体移动，渲染用 */
   world: { x: number; y: number };
   kind: AttachKind;
+  /** 用户显式指定的端点：不再按距离自动吸附，也不会被运动中的物体「接住」 */
+  explicit?: boolean;
 }
 
 interface Link {
@@ -61,6 +76,16 @@ interface RopeJointRef {
   bodyB: any;
 }
 
+/** 圆环/半圆环的解析约束参数：build 时登记，运行中每步用它接管进入环内的物体 */
+interface RingSpec {
+  id: string;
+  x: number;
+  y: number;
+  R: number;
+  inner: boolean;
+  arcBounds?: { min: number; max: number };
+}
+
 /** 连接件端点离刚体表面的吸附距离（米） */
 const LINK_ATTACH_RADIUS = 0.45;
 /** 连接件端点离固定面的吸附距离（米） */
@@ -69,6 +94,8 @@ const LINK_SURFACE_RADIUS = 0.4;
 const LINK_CAPTURE_GAP = 0.12;
 /** 弹簧线圈的碰撞厚度（米） */
 const COIL_RADIUS = 0.03;
+/** 运行中接管圆环物体后，用几帧把半径平滑过渡到壁（避免单帧瞬移） */
+const BEAD_BLEND_STEPS = 6;
 /** 地面/传送带实体顶面相对轨道面下调的距离，避免双层接触（米） */
 const SURFACE_GAP = 0.03;
 
@@ -97,6 +124,33 @@ interface Belt {
   mu: number;
 }
 
+/**
+ * 电磁场区域（矩形）：匀强电场 E 与垂直纸面的磁场 B。
+ * E 用「大小 + 方向角」表达，B 用带符号的 z 分量（正＝向外 ⊙）。
+ */
+interface FieldSpec {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  ex: number;
+  ey: number;
+  B: number;
+}
+
+/**
+ * 叠加后的合场。
+ * 多个场区重叠时按叠加原理合成：E 矢量相加、B（垂直纸面分量）代数和。
+ * ids 保留参与叠加的场区，受力图据此显示来源。
+ */
+interface CombinedField {
+  ex: number;
+  ey: number;
+  B: number;
+  ids: string[];
+}
+
 interface Bead {
   id: string;
   ringId: string;
@@ -115,6 +169,10 @@ interface Bead {
   normalVector: V2;
   /** 半圆环：有效的极角区间；整圆没有限制 */
   arcBounds?: { min: number; max: number };
+  /** 接管瞬间的实际半径：用它平滑过渡到 L，避免一帧内瞬移到壁上 */
+  captureL?: number;
+  /** 剩余过渡步数 */
+  blend?: number;
 }
 
 /**
@@ -137,9 +195,25 @@ export class PhysicsEngine {
   /** 建体时的真实质量：圆环质点被设为 kinematic 后 getMass() 会变 0，必须留档 */
   private massMap = new Map<string, number>();
   private beads: Bead[] = [];
+  /** 圆环 / 半圆环的解析约束参数（运行中要能接管刚落入环内的物体） */
+  private rings: RingSpec[] = [];
+  /**
+   * 滑出半圆环端点后还在碗口附近的物体：确认甩到环外之前不重新接管。
+   * （落回碗里时应该能再接住，所以这里只是暂缓，不是永久拒绝。）
+   */
+  private detached = new Set<string>();
+  /**
+   * 因为支持力 N < 0 而真实脱离的物体（过顶临界、拱桥飞出）。
+   * 这是物理结论，不是几何擦边：脱离后已经交回刚体引擎做抛体运动，
+   * 绝不能下一步又被解析约束抓回去。
+   */
+  private released = new Set<string>();
   private links: Link[] = [];
   private linkMap = new Map<string, Link>();
   private belts: Belt[] = [];
+  private fields: FieldSpec[] = [];
+  /** 本步处在电磁场里的带电体：这类物体不能再走"按重力势能补速率"的过弯导向 */
+  private fieldBodies = new Set<string>();
   private segments: { ax: number; ay: number; bx: number; by: number }[] = [];
   /** 接缝圆角段：只在过弯区启用无损导向，避免影响碰撞/弹簧/传送带 */
   private arcSegments: { ax: number; ay: number; bx: number; by: number }[] = [];
@@ -148,6 +222,11 @@ export class PhysicsEngine {
   private entityMap = new Map<string, Entity>();
   /** 被弹簧/绳连住的物体：不参与无损导向，否则会把弹簧做的功补掉 */
   private linkedBodies = new Set<string>();
+  /**
+   * 需要圆环实体外壳的刚体：绳/弹簧/单摆连接件，以及显式开启真实转动的球。
+   * 这些物体不能交给解析质点模型（会废掉关节或转动），只能走真实碰撞面。
+   */
+  private shellBodies = new Set<string>();
   /** 过弯导向：步进前的速率与高度 */
   private guideSpeeds = new Map<string, { v: number; y: number }>();
   /** 上一次有效的轨道法线：矩形过圆角是角点接触，接触偶有中断，用它维持连续约束 */
@@ -213,19 +292,39 @@ export class PhysicsEngine {
     const rings: Entity[] = [];
     for (const e of scene.entities) {
       if (e.type === 'ring' || e.type === 'arc') rings.push(e);
-      else if (e.type === 'wall') this.buildWall(world, e);
+      else if (e.type === 'wall' || e.type === 'bumper') this.buildWall(world, e);
       else if (e.type === 'ground' || e.type === 'incline') this.buildStatic(world, e);
       else if (e.type === 'belt') this.buildBelt(world, e);
       else if (e.type === 'block' || e.type === 'ball') this.buildDynamic(world, e);
+      else if (e.type === 'efield') this.fields.push(this.buildField(e));
     }
-    for (const ring of rings) this.attachRing(ring);
+    // 连接件先建：圆环接管前要知道哪些物体被绳/弹簧连着（它们不能变成 Bead）
     this.buildLinks(world, scene);
+    // 单摆内部带一个动态摆球，同样属于「被连接刚体」，必须在圆环接管前登记
+    this.buildPendulums(world, scene);
     for (const link of this.links) {
       if (link.a.bodyId) this.linkedBodies.add(link.a.bodyId);
       if (link.b.bodyId) this.linkedBodies.add(link.b.bodyId);
     }
+    this.markLinkedFilters();
+    for (const ring of rings) this.attachRing(world, ring);
     this.placeBeads();
     this.capture();
+  }
+
+  private buildField(e: Entity): FieldSpec {
+    const E = num(e, 'E', 0);
+    const dir = (num(e, 'edir', 90) * Math.PI) / 180;
+    return {
+      id: e.id,
+      x: e.x,
+      y: e.y,
+      w: num(e, 'width', 6),
+      h: num(e, 'height', 4),
+      ex: E * Math.cos(dir),
+      ey: E * Math.sin(dir),
+      B: num(e, 'B', 0),
+    };
   }
 
   private buildStatic(world: any, e: Entity): void {
@@ -241,16 +340,19 @@ export class PhysicsEngine {
   }
 
   /**
-   * 弹簧/绳：两端自动吸附最近的物体。
-   * 优先级：可动刚体（吸到表面）→ 固定面（轨道/斜面/地面/挡板/传送带/圆环）→ 悬空固定点。
-   * 不需要手动连线，摆放位置即连接关系；画布上拖动端点可精确落位。
+   * 弹簧/绳：两端连接。
+   *
+   * 自动模式（默认）：按距离吸附最近的物体 / 固定面 / 悬空点，摆放位置即连接关系。
+   * 显式模式：用户拖过端点或在面板里选过连接方式后，每端严格按 params.aBody / bBody
+   * 绑定到指定刚体，未绑定的端固定在世界坐标上，不再自动吸附或被路过物体接住。
    */
   private buildLinks(world: any, scene: Scene): void {
     for (const e of scene.entities) {
       if (e.type !== 'spring' && e.type !== 'rope') continue;
       const { a, b } = linkEnds(e);
-      const endA = this.resolveLinkEnd(scene, a);
-      const endB = this.resolveLinkEnd(scene, b, endA.body);
+      const explicit = hasExplicitEnds(e);
+      const endA = explicit ? this.resolvePinnedEnd(e, 'a', a) : this.resolveLinkEnd(scene, a);
+      const endB = explicit ? this.resolvePinnedEnd(e, 'b', b) : this.resolveLinkEnd(scene, b, endA.body);
       // 两端吸到同一个刚体上没有意义
       if (endA.body && endB.body === endA.body) continue;
 
@@ -307,8 +409,14 @@ export class PhysicsEngine {
             new RopeJoint({ bodyA: anchorA, bodyB: anchorB, localAnchorA: la, localAnchorB: lb, maxLength: rest })
           );
         }
-        // 绳 / 轻杆的张力来自关节约束求解器，步进后读 getReactionForce
-        this.ropeJoints.push({ linkId: e.id, joint, bodyA: anchorA, bodyB: anchorB });
+        // 两端都固定在世界上时没有可求解的动力学：planck 不会初始化该关节的
+        // 约束矢量，之后读反力会崩。这种绳只作静态展示，不建关节、张力恒为 0。
+        if (endA.body || endB.body) {
+          // 绳 / 轻杆的张力来自关节约束求解器，步进后读 getReactionForce
+          this.ropeJoints.push({ linkId: e.id, joint, bodyA: anchorA, bodyB: anchorB });
+        } else {
+          world.destroyJoint(joint);
+        }
       } else {
         // 阻尼比 ζ 按 c = 2ζ√(k·m_eff) 换算，m_eff 必须是这一阶振型的有效质量：
         // 两端都是刚体时取约化质量 m₁m₂/(m₁+m₂)，一端固定时取另一端质量。
@@ -322,6 +430,186 @@ export class PhysicsEngine {
 
       this.links.push(link);
       this.linkMap.set(link.id, link);
+    }
+  }
+
+  /**
+   * 单摆：静态悬点 + 动态摆球 + 刚化摆线（DistanceJoint）。
+   *
+   * 为什么不用现有「绳」组件拼：单摆是一个组件，摆长、初始摆角、摆球质量都在同一处调；
+   * 摆球作为组件内部刚体登记，受力分析、张力读数、轨迹都走既有管线。
+   * 摆球同时登记为「被连接刚体」：圆环解析约束绝不能把它设成 kinematic，
+   * 否则摆线张力会被废掉（与绳吊球是同一个坑）。
+   */
+  private buildPendulums(world: any, scene: Scene): void {
+    for (const e of scene.entities) {
+      if (e.type !== 'pendulum') continue;
+      const { pivot, bob, length, radius } = pendulumEnds(e);
+      const bobId = pendulumBobId(e);
+      const mass = Math.max(0.01, num(e, 'mass', 0.5));
+      const density = mass / (Math.PI * radius * radius);
+      const body = world.createBody({
+        type: 'dynamic',
+        position: new Vec2(bob.x, bob.y),
+        linearDamping: 0,
+        angularDamping: 0,
+        fixedRotation: true,
+        bullet: true,
+      });
+      const fixture = body.createFixture(new Circle(radius), { density, friction: 0, restitution: 0 });
+      fixture.setUserData(bodyTag(0, 0, bobId, `${e.name}·摆球`));
+
+      this.dynamicBodies.set(bobId, body);
+      this.bodyIds.set(body, bobId);
+      this.radiusMap.set(bobId, radius);
+      this.massMap.set(bobId, body.getMass());
+      // 合成实体：让受力面板、运动面板与画布按同一个名字/类型查到摆球
+      this.entityMap.set(bobId, { ...e, id: bobId, type: 'ball', name: `${e.name}·摆球` });
+
+      const anchor = world.createBody({ type: 'static', position: new Vec2(pivot.x, pivot.y) });
+      const joint = world.createJoint(
+        new DistanceJoint({
+          bodyA: anchor,
+          bodyB: body,
+          localAnchorA: new Vec2(0, 0),
+          localAnchorB: new Vec2(0, 0),
+          length,
+          frequencyHz: 0,
+          dampingRatio: 0,
+        })
+      );
+      this.ropeJoints.push({ linkId: e.id, joint, bodyA: anchor, bodyB: body });
+
+      const link: Link = {
+        id: e.id,
+        type: 'rope',
+        a: { body: null, bodyId: null, local: { x: 0, y: 0 }, fixed: { ...pivot }, world: { ...pivot }, kind: 'world', explicit: true },
+        b: {
+          body,
+          bodyId: bobId,
+          local: { x: 0, y: 0 },
+          fixed: { ...bob },
+          world: { ...bob },
+          kind: 'body',
+          explicit: true,
+        },
+        L0: length,
+        k: 0,
+        c: 0,
+        rigid: true,
+        extension: 0,
+        force: 0,
+        slack: 0,
+      };
+      this.links.push(link);
+      this.linkMap.set(link.id, link);
+      this.linkedBodies.add(bobId);
+    }
+  }
+
+  /**
+   * 电磁场力的施加。
+   *
+   * 电场：F = qE，与重力同为恒力，直接 applyForce。
+   * 磁场：F = qv×B（B 垂直纸面），洛伦兹力不做功、只改变速度方向。
+   *   如果也按「每步加一次力」处理，半隐式欧拉会让速率缓慢增长（半径越转越大），
+   *   与「匀强磁场里做匀速圆周运动」的课本结论矛盾。
+   *   这里按精确解把速度旋转 ωΔt（ω = qB/m），速率严格不变，
+   *   半径与周期精确等于 r = mv/(qB)、T = 2πm/(qB)；受力图里的洛伦兹力按 qvB 登记。
+   */
+  /**
+   * 世界坐标点所在的所有匀强场区。
+   *
+   * 多个场区可能重叠（例如一个只加 B 的大区域里再放一个只加 E 的小区域），
+   * 匀强场按叠加原理叠加，所以这里必须返回全部覆盖该点的场区，
+   * 不能像过去那样「找到第一个就返回」——那样重叠区只有先声明的那个场生效。
+   */
+  private fieldsAt(x: number, y: number): FieldSpec[] {
+    const out: FieldSpec[] = [];
+    for (const f of this.fields) {
+      if (Math.abs(x - f.x) <= f.w / 2 && Math.abs(y - f.y) <= f.h / 2) out.push(f);
+    }
+    return out;
+  }
+
+  /**
+   * 叠加后的合场：E 按矢量相加，B 按「垂直纸面分量」代数和。
+   * 返回 null 表示该点不在任何场区内。
+   */
+  private combinedFieldAt(x: number, y: number): CombinedField | null {
+    const list = this.fieldsAt(x, y);
+    if (!list.length) return null;
+    let ex = 0;
+    let ey = 0;
+    let B = 0;
+    for (const f of list) {
+      ex += f.ex;
+      ey += f.ey;
+      B += f.B;
+    }
+    return { ex, ey, B, ids: list.map((f) => f.id) };
+  }
+
+  /** 受力图里的场区名字：单个场区用它自己的名字，叠加时标明是合场 */
+  private fieldLabel(ids: string[]): string {
+    if (ids.length === 1) return this.entityMap.get(ids[0])?.name ?? '电磁场';
+    const names = ids.map((id) => this.entityMap.get(id)?.name ?? '电磁场');
+    return `合场（${names.join(' + ')}）`;
+  }
+
+  private applyFieldForces(): void {
+    this.fieldBodies.clear();
+    if (!this.fields.length) return;
+    for (const [id, body] of this.dynamicBodies) {
+      if (!body.isDynamic?.()) continue;
+      const e = this.entityMap.get(id);
+      const q = e ? num(e, 'charge', 0) : 0;
+      if (!q) continue;
+      const p = body.getPosition();
+      const field = this.combinedFieldAt(p.x, p.y);
+      if (!field) continue;
+      const mass = this.massMap.get(id) ?? 0;
+      if (mass <= 0) continue;
+      this.fieldBodies.add(id);
+      const fieldName = this.fieldLabel(field.ids);
+      // id 用全部场区的组合键保证唯一；sourceId 取主场区，下游按实体 id 定位仍可用
+      const sourceKey = field.ids.join('+');
+      const sourceId = field.ids[0];
+
+      if (field.ex !== 0 || field.ey !== 0) {
+        const fx = q * field.ex;
+        const fy = q * field.ey;
+        if (Number.isFinite(fx) && Number.isFinite(fy)) {
+          body.applyForce(new Vec2(fx, fy), new Vec2(p.x, p.y), true);
+          this.aggregator.add(id, 'electric', { x: fx, y: fy }, { x: p.x, y: p.y }, {
+            id: `electric:${sourceKey}:${id}`,
+            sourceId,
+            sourceLabel: fieldName,
+            symbol: 'F电',
+            label: '电场力',
+          });
+        }
+      }
+
+      if (field.B !== 0) {
+        const v = body.getLinearVelocity();
+        // F = q v × B ẑ = qB(v_y, −v_x)：速度按 −ωΔt 旋转（ω = qB/m）
+        const omega = (q * field.B) / mass;
+        const phi = Math.max(-0.35, Math.min(0.35, omega * this.currentDt));
+        const cs = Math.cos(phi);
+        const sn = Math.sin(phi);
+        body.setLinearVelocity(new Vec2(v.x * cs + v.y * sn, -v.x * sn + v.y * cs));
+        const fb = { x: q * field.B * v.y, y: -q * field.B * v.x };
+        if (Number.isFinite(fb.x) && Number.isFinite(fb.y)) {
+          this.aggregator.add(id, 'electric', fb, { x: p.x, y: p.y }, {
+            id: `lorentz:${sourceKey}:${id}`,
+            sourceId,
+            sourceLabel: fieldName,
+            symbol: 'F洛',
+            label: '洛伦兹力',
+          });
+        }
+      }
     }
   }
 
@@ -344,7 +632,8 @@ export class PhysicsEngine {
   private linkEndView(end: LinkEnd): LinkEndView {
     // 自由端附近有物体时给个提示，让"即将接住"这件事看得见。
     // 吸附半径是 0.45 m，所以提示范围要更大一点，否则几乎看不到。
-    const near = end.kind === 'world' && !!this.findLinkBody(end.fixed, 0.6);
+    // 显式指定的固定端不会被接住，不再提示。
+    const near = end.kind === 'world' && !end.explicit && !!this.findLinkBody(end.fixed, 0.6);
     return {
       x: end.world.x,
       y: end.world.y,
@@ -393,6 +682,37 @@ export class PhysicsEngine {
 
     const fixed = { x: p.x, y: p.y };
     return { body: null, bodyId: null, local: { x: 0, y: 0 }, fixed, world: { ...fixed }, kind: 'world' };
+  }
+
+  /**
+   * 显式端点：绑定到用户指定的刚体（质心作为物理锚点），否则固定在给定世界坐标。
+   * 若引用的物体已被删除或不再是动态刚体，退化为固定点，不报错也不乱吸。
+   */
+  private resolvePinnedEnd(e: Entity, which: 'a' | 'b', p: Vec2Model): LinkEnd {
+    const bodyId = endBodyId(e, which);
+    const body = bodyId ? this.dynamicBodies.get(bodyId) : null;
+    if (body) {
+      const c = body.getPosition();
+      const center = { x: c.x, y: c.y };
+      return {
+        body,
+        bodyId,
+        local: { x: 0, y: 0 },
+        fixed: { ...center },
+        world: { ...center },
+        kind: 'body',
+        explicit: true,
+      };
+    }
+    return {
+      body: null,
+      bodyId: null,
+      local: { x: 0, y: 0 },
+      fixed: { x: p.x, y: p.y },
+      world: { x: p.x, y: p.y },
+      kind: 'world',
+      explicit: true,
+    };
   }
 
   /** 离 p 最近的「可连接刚体」：按到刚体表面的距离算，端点落在物体内部也算贴着 */
@@ -453,6 +773,8 @@ export class PhysicsEngine {
       if (link.type !== 'spring') continue;
       for (const end of [link.a, link.b]) {
         if (end.body || end.kind !== 'world') continue;
+        // 用户显式固定的端点保持钉住，不被运动中的物体拽走
+        if (end.explicit) continue;
         const other = end === link.a ? link.b : link.a;
         const hit = this.findLinkBody(end.fixed, LINK_CAPTURE_GAP, other.body);
         if (!hit) continue;
@@ -623,15 +945,16 @@ export class PhysicsEngine {
   }
 
   private buildWall(world: any, e: Entity): void {
-    const t = num(e, 'thickness', 0.3);
+    const isBumper = e.type === 'bumper';
+    const t = num(e, 'thickness', isBumper ? 0.24 : 0.3);
     const h = num(e, 'height', 1.4);
-    const angle = (e.rotation * Math.PI) / 180;
+    const mu = num(e, 'friction', isBumper ? 0.2 : 0.3);
+    const angle = isBumper ? 0 : (e.rotation * Math.PI) / 180;
     const body = world.createBody({ type: 'static', position: new Vec2(e.x, e.y), angle });
-    const fixture = body.createFixture(new Box(t / 2, h / 2), {
-      friction: num(e, 'friction', 0.3),
-      restitution: 0,
-    });
-    fixture.setUserData(surfaceTag(num(e, 'friction', 0.3), 0, false, e.id, e.name));
+    const fixture = body.createFixture(new Box(t / 2, h / 2), { friction: mu, restitution: 0 });
+    // 缓冲垫自带回弹规定：e 由面决定，而不是由撞上来的物体决定
+    const eOverride = isBumper ? num(e, 'restitution', 0.8) : undefined;
+    fixture.setUserData(surfaceTag(mu, 0, false, e.id, e.name, eOverride));
   }
 
   private buildDynamic(world: any, e: Entity): void {
@@ -685,52 +1008,195 @@ export class PhysicsEngine {
   }
 
   /** 整圆与半圆环共用解析约束；半圆环额外限制极角区间，滑出端点就交回刚体引擎 */
-  private attachRing(ring: Entity): void {
+  private attachRing(world: any, ring: Entity): void {
     const isArc = ring.type === 'arc';
     const R = num(ring, 'radius', 1.2);
     const inner = str(ring, 'wall', 'inner') !== 'outer';
     let arcBounds: { min: number; max: number } | undefined;
     if (isArc) {
-      const start = arcStartAngle(str(ring, 'opening', 'up') as ArcOpening);
+      // 与 arcPoints 完全一致：基准朝向 + 自转角，否则解析约束的极角区间会和画面对不上
+      const start = arcStartAngle(str(ring, 'opening', 'up') as ArcOpening) + radians(num(ring, 'tilt', 0));
       arcBounds = { min: start, max: start + radians(num(ring, 'sweep', 180)) };
     }
 
+    const spec: RingSpec = { id: ring.id, x: ring.x, y: ring.y, R, inner, arcBounds };
+    this.rings.push(spec);
+
+    /**
+     * 半圆环已经并入 paths.ts 的统一表面：链接刚体直接和那条 Chain 接触。
+     * 这里再建一层同点列的外壳，会得到两条重合的接触记录，摩擦也会施加两次。
+     * 整圆不是可站立表面，必须单独建一圈实体壳：否则从环外飞来的普通投射物
+     * 会先穿过环壁再被解析约束吸进去，画面上看起来就是「穿环」。
+     */
+    if (!isArc) this.buildRingShell(world, ring, R);
     for (const [id, body] of this.dynamicBodies) {
-      const r = this.radiusMap.get(id) ?? 0.2;
-      const p = body.getPosition();
-      const d = Math.hypot(p.x - ring.x, p.y - ring.y);
-      const L = inner ? Math.max(0.12, R - r) : R + r;
+      if (this.shellBodies.has(id)) continue;
+      this.tryAttachBead(spec, id, body);
+    }
+  }
 
-      if (inner && d > R + 0.05) continue;
-      if (!inner && Math.abs(d - L) > 0.8) continue;
+  /**
+   * 整圆的实体外壳：与画布同一份点列，普通物体和 CAT_LINKED 物体都会碰它。
+   * 解析质点并不是由外壳托住的，接管时会把自身过滤位排除 CAT_RING，
+   * 所以同一物体不会同时吃到「解析约束 + 外壳接触」两份约束。
+   */
+  private buildRingShell(world: any, ring: Entity, R: number): void {
+    const pts = arcPoints(ring.x, ring.y, {
+      radius: R,
+      sweep: 360,
+      opening: 'up',
+      wall: 'inner',
+      samples: 64,
+    });
+    if (!pts || pts.length < 2) return;
+    const verts = pts.map((p) => new Vec2(p.x, p.y));
+    // 闭合链去掉与首点重复的末点
+    verts.pop();
+    const mu = num(ring, 'friction', 0);
+    const body = world.createBody({ type: 'static', position: new Vec2(0, 0) });
+    const fixture = body.createFixture(new Chain(verts, true), { friction: mu, restitution: 0 });
+    fixture.setUserData(surfaceTag(mu, 0, false, ring.id, ring.name));
+    fixture.setFilterData({
+      categoryBits: CAT_RING,
+      maskBits: CAT_DEFAULT | CAT_LINKED,
+      groupIndex: 0,
+    });
+  }
 
-      let theta = Math.atan2(p.y - ring.y, p.x - ring.x);
-      if (arcBounds) {
-        while (theta < arcBounds.min) theta += Math.PI * 2;
-        while (theta >= arcBounds.min + Math.PI * 2) theta -= Math.PI * 2;
-        if (theta > arcBounds.max + 0.02) continue;
-      }
-      const v = body.getLinearVelocity();
-      const vt = v.x * -Math.sin(theta) + v.y * Math.cos(theta);
-      const mass = body.getMass();
-
-      body.setKinematic();
-      this.beads.push({
-        id,
-        ringId: ring.id,
-        body,
-        cx: ring.x,
-        cy: ring.y,
-        L,
-        theta,
-        omega: vt / L,
-        mass,
-        inner,
-        contact: true,
-        normalForce: 0,
-        normalVector: { x: 0, y: 0 },
-        arcBounds,
+  /** 解析质点接管时排除整圆外壳，交回刚体引擎时恢复 */
+  private setBeadFilter(body: any, attached: boolean): void {
+    for (let f = body.getFixtureList(); f; f = f.getNext()) {
+      f.setFilterData({
+        categoryBits: CAT_DEFAULT,
+        maskBits: attached ? 0xffff & ~CAT_RING : 0xffff,
+        groupIndex: 0,
       });
+    }
+  }
+
+  /**
+   * 把需要真实碰撞面的刚体标成 CAT_LINKED，使它们能与圆环外壳接触。
+   * 除绳/弹簧/单摆外，显式开启「允许转动」的球也不走解析质点：
+   * 质点模型把姿态强行设成 θ+π/2，会悄悄抹掉用户打开的自转。
+   */
+  private markLinkedFilters(): void {
+    const mark = (id: string) => {
+      const body = this.dynamicBodies.get(id);
+      if (!body) return;
+      this.shellBodies.add(id);
+      for (let f = body.getFixtureList(); f; f = f.getNext()) {
+        f.setFilterData({ categoryBits: CAT_DEFAULT | CAT_LINKED, maskBits: 0xffff, groupIndex: 0 });
+      }
+    };
+    for (const id of this.linkedBodies) mark(id);
+    for (const id of this.dynamicBodies.keys()) {
+      const e = this.entityMap.get(id);
+      if (e && bool(e, 'spin', false)) mark(id);
+    }
+  }
+
+  /**
+   * 把一个刚体挂到圆环解析约束上。
+   * build 时对「已经在环内」的物体调用一次；运行中由 captureBeads() 每步调用，
+   * 这样从碗口落进来的球、滑出弧端点后又落回的球都能重新接管，
+   * 而不是因为没有实体碰撞面直接穿过半圆环。
+   *
+   * 接管时只保留切向速度：径向分量相当于被壁挡住（完全非弹性），
+   * 与 e=0 的接触一致，不会凭空多出能量。
+   */
+  private tryAttachBead(spec: RingSpec, id: string, body: any, strict = false): boolean {
+    // 打开「允许转动」的球必须保留刚体姿态，不能被质点模型接管
+    const entity = this.entityMap.get(id);
+    if (entity && bool(entity, 'spin', false)) return false;
+    const r = this.radiusMap.get(id) ?? 0.2;
+    const p = body.getPosition();
+    const d = Math.hypot(p.x - spec.x, p.y - spec.y);
+    const L = spec.inner ? Math.max(0.12, spec.R - r) : spec.R + r;
+
+    if (spec.inner && d > spec.R + 0.05) return false;
+    if (!spec.inner && Math.abs(d - L) > 0.8) return false;
+    /**
+     * 接管必须「已经贴到壁附近」：解析约束接管后会把球心放到 L 上，
+     * 如果球还在环内老远（比如从碗口自由落体到半途），接管就等于凭空瞬移。
+     * 运行中窗口按径向速度自适应，保证快速下落的球也不会被漏掉一步跨过；
+     * 真正落位再由 placeBeads 的 BEAD_BLEND_STEPS 过渡完成。
+     *
+     * build 时也必须检查：过去对「圆心附近」的球直接接管，重建后球会瞬移到环壁。
+     * 现在只接管本来就贴着壁摆放的物体；其余物体留在刚体世界，先与实体壳
+     * 正常碰撞，等贴壁后由 captureBeads 平滑接管。
+     */
+    if (strict) {
+      const vNow = body.getLinearVelocity();
+      const radial =
+        d > 1e-6 ? Math.abs((vNow.x * (p.x - spec.x) + vNow.y * (p.y - spec.y)) / d) : 0;
+      const win = Math.max(0.05, radial * Math.max(this.currentDt, 1e-6) * 1.5);
+      if (Math.abs(d - L) > win) return false;
+    } else if (Math.abs(d - L) > 0.08) {
+      return false;
+    }
+
+    let theta = Math.atan2(p.y - spec.y, p.x - spec.x);
+    if (spec.arcBounds) {
+      // O(1) 取模归一化到 [min, min+2π)：原来的 while 循环在 theta/min 为
+      // Infinity 时会永远减不到头，engine.step 死循环 → 整个仿真卡死、重置无效。
+      const min = spec.arcBounds.min;
+      const TWO_PI = Math.PI * 2;
+      if (Number.isFinite(theta) && Number.isFinite(min)) {
+        theta = min + ((((theta - min) % TWO_PI) + TWO_PI) % TWO_PI);
+      }
+      if (theta > spec.arcBounds.max + 0.02) return false;
+    }
+    const v = body.getLinearVelocity();
+    const vt = v.x * -Math.sin(theta) + v.y * Math.cos(theta);
+    const mass = body.getMass();
+
+    this.setBeadFilter(body, true);
+    body.setKinematic();
+    this.beads.push({
+      id,
+      ringId: spec.id,
+      body,
+      cx: spec.x,
+      cy: spec.y,
+      L,
+      theta,
+      omega: vt / L,
+      mass,
+      inner: spec.inner,
+      contact: true,
+      normalForce: 0,
+      normalVector: { x: 0, y: 0 },
+      arcBounds: spec.arcBounds,
+      // 运行中接管：从当前位置的半径平滑收到 L，几帧内贴合，肉眼看不到跳变
+      captureL: strict ? d : undefined,
+      blend: strict ? BEAD_BLEND_STEPS : undefined,
+    });
+    return true;
+  }
+
+  /** 运行中接管新进入环内的物体（整圆内部没有可站立表面，不接管就会直接穿过去） */
+  private captureBeads(): void {
+    if (!this.rings.length) return;
+    const active = new Set<string>();
+    for (const bead of this.beads) if (bead.contact) active.add(bead.id);
+    for (const spec of this.rings) {
+      for (const [id, body] of this.dynamicBodies) {
+        if (active.has(id)) continue;
+        // 绳/弹簧/单摆与开启转动的球走真实碰撞面，不能被解析约束接管
+        if (this.shellBodies.has(id)) continue;
+        if (!body.isDynamic?.()) continue;
+        const key = `${spec.id}:${id}`;
+        if (this.released.has(key)) continue;
+        if (this.detached.has(key)) {
+          // 刚脱离（过顶临界 / 滑出弧端点）：必须先真正甩到环外才能再接管，
+          // 否则球在最高点脱离后会立刻被抓回来，抛体运动根本不会发生。
+          const p = body.getPosition();
+          const d = Math.hypot(p.x - spec.x, p.y - spec.y);
+          if (d <= spec.R + 0.05) continue;
+          this.detached.delete(key);
+        }
+        if (this.tryAttachBead(spec, id, body, true)) active.add(id);
+      }
     }
   }
 
@@ -739,10 +1205,29 @@ export class PhysicsEngine {
       if (!bead.contact) continue;
       const g = this.gravity;
       const k = g / bead.L;
+      const entity = this.entityMap.get(bead.id);
+      const charge = entity ? num(entity, 'charge', 0) : 0;
+      const mass = bead.mass;
 
-      bead.omega += (-k * Math.cos(bead.theta) * dt) / 2;
+      /**
+       * 重力切向分量之外，电场切向分量也改变角速度。
+       * 磁场力始终沿径向（速度沿切向），只进入支持力，不做功。
+       */
+      const alphaAt = (theta: number): number => {
+        let alpha = -k * Math.cos(theta);
+        if (!charge || mass <= 0) return alpha;
+        const px = bead.cx + bead.L * Math.cos(theta);
+        const py = bead.cy + bead.L * Math.sin(theta);
+        const field = this.combinedFieldAt(px, py);
+        if (!field) return alpha;
+        const tx = -Math.sin(theta);
+        const ty = Math.cos(theta);
+        return alpha + (charge * (field.ex * tx + field.ey * ty)) / (mass * bead.L);
+      };
+
+      bead.omega += (alphaAt(bead.theta) * dt) / 2;
       bead.theta += bead.omega * dt;
-      bead.omega += (-k * Math.cos(bead.theta) * dt) / 2;
+      bead.omega += (alphaAt(bead.theta) * dt) / 2;
 
       // 半圆环：滑出圆弧端点即离开轨道，交回刚体引擎做抛体运动
       if (
@@ -752,42 +1237,82 @@ export class PhysicsEngine {
         bead.contact = false;
         bead.normalForce = 0;
         bead.normalVector = { x: 0, y: 0 };
+        this.setBeadFilter(bead.body, false);
         bead.body.setDynamic();
         bead.body.setLinearVelocity(this.beadVelocity(bead));
+        this.detached.add(`${bead.ringId}:${bead.id}`);
         continue;
       }
 
-      // 内壁：绳模型，支持力只能指向圆心 N = m(Lω² − g·sinθ)
-      // 外壁：拱桥/杆模型，支持力只能背离圆心 N = m(g·sinθ − Lω²)
+      const p = {
+        x: bead.cx + bead.L * Math.cos(bead.theta),
+        y: bead.cy + bead.L * Math.sin(bead.theta),
+      };
+      const radial = { x: Math.cos(bead.theta), y: Math.sin(bead.theta) };
+      const velocity = this.beadVelocity(bead);
+      const field = charge ? this.combinedFieldAt(p.x, p.y) : null;
+      const forceE = field ? { x: charge * field.ex, y: charge * field.ey } : null;
+      const forceB =
+        field && field.B !== 0
+          ? { x: charge * field.B * velocity.y, y: -charge * field.B * velocity.x }
+          : null;
+      // 场力的径向分量由壁面支持力承担：内壁时向外为正，外壁时符号相反
+      const fieldRadial =
+        (forceE?.x ?? 0) * radial.x + (forceE?.y ?? 0) * radial.y +
+        (forceB?.x ?? 0) * radial.x + (forceB?.y ?? 0) * radial.y;
+
+      // 内壁：绳模型，支持力指向圆心；外壁：拱桥/杆模型，支持力背离圆心
       // N < 0 即无法维持接触，物体真实脱离圆周运动
       const v2 = bead.L * bead.omega * bead.omega;
-      const normal = bead.mass * (bead.inner ? v2 - g * Math.sin(bead.theta) : g * Math.sin(bead.theta) - v2);
+      const base = bead.mass * (bead.inner ? v2 - g * Math.sin(bead.theta) : g * Math.sin(bead.theta) - v2);
+      const normal = base + (bead.inner ? fieldRadial : -fieldRadial);
       if (normal < 0) {
         // 支持力只能推不能拉：N<0 即脱离，本帧不再有圆环接触力
         bead.contact = false;
         bead.normalForce = 0;
         bead.normalVector = { x: 0, y: 0 };
+        this.setBeadFilter(bead.body, false);
         bead.body.setDynamic();
         bead.body.setLinearVelocity(this.beadVelocity(bead));
+        // 物理脱离（过顶临界 / 拱桥飞出）：永久交回刚体，不再被解析约束接管
+        this.released.add(`${bead.ringId}:${bead.id}`);
         continue;
       }
 
       // 内壁指向圆心、外壁背离圆心：这是解析约束直接给出的支持力，
       // 不是由位置「推测」出来的 mg·cosθ。
-      const radial = { x: Math.cos(bead.theta), y: Math.sin(bead.theta) };
       const dir = bead.inner ? vscale(radial, -1) : radial;
       bead.normalForce = normal;
       bead.normalVector = dir;
-      const p = {
-        x: bead.cx + bead.L * Math.cos(bead.theta),
-        y: bead.cy + bead.L * Math.sin(bead.theta),
-      };
       this.aggregator.add(bead.id, 'normal', vscale(dir, normal), p, {
         id: `normal:ring:${bead.ringId}:${bead.id}`,
         sourceId: bead.ringId,
         sourceLabel: this.entityMap.get(bead.ringId)?.name ?? '圆环',
         label: bead.inner ? '圆环支持力' : '桥面支持力',
       });
+      if (field) {
+        const fieldName = this.fieldLabel(field.ids);
+        const sourceKey = field.ids.join('+');
+        const sourceId = field.ids[0];
+        if (forceE && (forceE.x !== 0 || forceE.y !== 0)) {
+          this.aggregator.add(bead.id, 'electric', forceE, p, {
+            id: `electric:${sourceKey}:${bead.id}`,
+            sourceId,
+            sourceLabel: fieldName,
+            symbol: 'F电',
+            label: '电场力',
+          });
+        }
+        if (forceB && (forceB.x !== 0 || forceB.y !== 0)) {
+          this.aggregator.add(bead.id, 'electric', forceB, p, {
+            id: `lorentz:${sourceKey}:${bead.id}`,
+            sourceId,
+            sourceLabel: fieldName,
+            symbol: 'F洛',
+            label: '洛伦兹力',
+          });
+        }
+      }
     }
     this.placeBeads();
   }
@@ -802,8 +1327,15 @@ export class PhysicsEngine {
   private placeBeads(): void {
     for (const bead of this.beads) {
       if (!bead.contact) continue;
+      // 接管后的几帧里，半径从 captureL 线性收到 L：球是「滑到壁上」而不是一帧跳过去
+      let L = bead.L;
+      if (bead.blend && bead.blend > 0 && bead.captureL !== undefined) {
+        bead.blend -= 1;
+        L = bead.L + (bead.captureL - bead.L) * (bead.blend / BEAD_BLEND_STEPS);
+        if (bead.blend <= 0) bead.captureL = undefined;
+      }
       bead.body.setPosition(
-        new Vec2(bead.cx + bead.L * Math.cos(bead.theta), bead.cy + bead.L * Math.sin(bead.theta)),
+        new Vec2(bead.cx + L * Math.cos(bead.theta), bead.cy + L * Math.sin(bead.theta)),
         bead.theta + Math.PI / 2
       );
       bead.body.setLinearVelocity(this.beadVelocity(bead));
@@ -968,6 +1500,7 @@ export class PhysicsEngine {
   private guideEligible(id: string): boolean {
     const e = this.entityMap.get(id);
     if (!e || (e.type !== 'block' && e.type !== 'ball')) return false;
+    if (this.fieldBodies.has(id)) return false;
     return !bool(e, 'spin', false) && !this.linkedBodies.has(id);
   }
 
@@ -1029,8 +1562,14 @@ export class PhysicsEngine {
       body.setAngularVelocity(0);
       let angle = Math.atan2(ty, tx);
       const cur = body.getAngle();
-      while (angle - cur > Math.PI / 2) angle -= Math.PI;
-      while (angle - cur < -Math.PI / 2) angle += Math.PI;
+      // O(1) 取与 cur 最接近的 π 周期等价角：原 while 循环在 cur 为 Infinity
+      // （bead 角度累加溢出）时死循环，卡死 engine.step。取模对巨值/Infinity 都安全。
+      if (Number.isFinite(angle) && Number.isFinite(cur)) {
+        let d = (angle - cur) % Math.PI;
+        if (d > Math.PI / 2) d -= Math.PI;
+        else if (d < -Math.PI / 2) d += Math.PI;
+        angle = cur + d;
+      }
       body.setTransform(new Vec2(p.x, p.y), angle);
     }
   }
@@ -1061,6 +1600,10 @@ export class PhysicsEngine {
     this.addGravityForces();
     this.stepLinks();
     this.applyBeltFriction(dt);
+    /** 先接管再施场力：被接管的物体由解析模型在 stepBeads 里统一处理，
+     *  否则同一步会同时吃到 applyFieldForces 和解析场的两份力。 */
+    this.captureBeads();
+    this.applyFieldForces();    // 电磁场：qE 与洛伦兹力（速度旋转，不做功）
     this.beforeGuide();
     this.world.step(dt, 8, 3);       // 回调中采集接触冲量 → 支持力 / 接触摩擦力
     this.collectSleepingContacts();  // 静止物体睡眠后不再触发 post-solve，补读求解器保存的冲量
@@ -1232,10 +1775,20 @@ export class PhysicsEngine {
     const invDt = 1 / dt;
     for (const ref of this.ropeJoints) {
       if (!ref.joint?.getReactionForce) continue;
-      const r = ref.joint.getReactionForce(invDt);
+      let r: V2 | null = null;
+      try {
+        r = ref.joint.getReactionForce(invDt);
+      } catch {
+        // 关节未被求解器初始化时（典型：两端都锚在静态世界点），planck 的
+        // getReactionForce 会读未定义矢量抛错。降级为「本步无张力」即可，
+        // 绝不能让一次受力读取炸掉整个 step / rebuild，否则播放与重置全部卡死。
+        continue;
+      }
       if (!r || !Number.isFinite(r.x) || !Number.isFinite(r.y)) continue;
       const link = this.linkMap.get(ref.linkId);
-      const label = this.entityMap.get(ref.linkId)?.name ?? (link?.rigid ? '轻杆' : '绳');
+      const ent = this.entityMap.get(ref.linkId);
+      const isPendulum = ent?.type === 'pendulum';
+      const label = isPendulum ? ent!.name : ent?.name ?? (link?.rigid ? '轻杆' : '绳');
       const a = ref.joint.getAnchorA();
       const b = ref.joint.getAnchorB();
       const push = (body: any, vector: V2, point: V2): void => {
@@ -1245,7 +1798,7 @@ export class PhysicsEngine {
           id: `tension:${ref.linkId}:${id}`,
           sourceId: ref.linkId,
           sourceLabel: label,
-          label: link?.rigid ? '轻杆作用力' : '绳张力',
+          label: isPendulum ? '摆线张力' : link?.rigid ? '轻杆作用力' : '绳张力',
         });
         if (link) link.force = vlen(vector);
       };
@@ -1395,10 +1948,15 @@ export class PhysicsEngine {
     this.massMap.clear();
     this.bodyIds.clear();
     this.beads = [];
+    this.rings = [];
+    this.detached.clear();
+    this.released.clear();
     this.links = [];
     this.linkMap.clear();
     this.ropeJoints = [];
     this.belts = [];
+    this.fields = [];
+    this.fieldBodies.clear();
     this.segments = [];
     this.arcSegments = [];
     this.pathPoints = [];

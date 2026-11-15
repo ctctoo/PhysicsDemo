@@ -5,7 +5,8 @@ import type { ImportSource, PersistenceAdapter } from './PersistenceAdapter';
 
 export class MemoryAdapter implements PersistenceAdapter {
   private store = new Map<string, string>();
-  private checkpoint: string | null = null;
+  /** 检查点按文档各存一份：原来只有一个槽位，多标签下后写的会盖掉前一个 */
+  private checkpoints = new Map<string, { raw: string; at: number }>();
   /** 验收脚本读取：每次 save 记一条，用于断言防抖 / 串行写入 */
   public writes: { id: string; revision: number; at: number }[] = [];
 
@@ -49,10 +50,20 @@ export class MemoryAdapter implements PersistenceAdapter {
   }
 
   async saveCheckpoint(document: ExperimentDocument): Promise<void> {
-    this.checkpoint = serializeDocument(document);
+    this.checkpoints.set(document.id, { raw: serializeDocument(document), at: Date.now() });
   }
 
-  async loadLatestCheckpoint(): Promise<ExperimentDocument | null> {
-    return this.checkpoint ? parseDocument(this.checkpoint) : null;
+  async loadLatestCheckpoint(allowedIds?: readonly string[]): Promise<ExperimentDocument | null> {
+    const allowed = allowedIds ? new Set(allowedIds) : null;
+    let best: { raw: string; at: number } | null = null;
+    for (const [id, item] of this.checkpoints) {
+      if (allowed && !allowed.has(id)) continue;
+      if (!best || item.at > best.at) best = item;
+    }
+    return best ? parseDocument(best.raw) : null;
+  }
+
+  async deleteCheckpoint(id: string): Promise<void> {
+    this.checkpoints.delete(id);
   }
 }

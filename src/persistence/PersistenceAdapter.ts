@@ -19,12 +19,16 @@ export interface PersistenceAdapter {
   import(file: ImportSource): Promise<ExperimentDocument>;
   /** 崩溃恢复用的最近一份有效检查点 */
   saveCheckpoint(document: ExperimentDocument): Promise<void>;
-  loadLatestCheckpoint(): Promise<ExperimentDocument | null>;
+  /** allowedIds 用于把恢复候选限制在当前工作区，避免「复活」已关闭 / 无关文档 */
+  loadLatestCheckpoint(allowedIds?: readonly string[]): Promise<ExperimentDocument | null>;
+  deleteCheckpoint(id: string): Promise<void>;
 }
 
 /** localStorage 只放轻量会话信息，不放完整文档 */
 export const SESSION_KEY = 'physdemo.workspace.session';
 export const ALIVE_KEY = 'physdemo.workspace.alive';
+/** 自动保存开关也是用户偏好，刷新后不应悄悄变回开启 */
+export const AUTOSAVE_KEY = 'physdemo.workspace.autosave';
 
 export function readLocal(key: string): string | null {
   try {

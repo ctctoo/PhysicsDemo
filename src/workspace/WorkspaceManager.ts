@@ -8,7 +8,8 @@
  * 切换流程 = 保存当前完整运行状态 → 自动暂停 → 装载目标状态 → 恢复画布/面板，
  * 目标标签默认暂停，用户主动点播放才会继续。
  */
-import { renameScene, setWorkspaceHooks, state } from '../store';
+import { watch } from 'vue';
+import { abortPendingEdit, isRestoring, renameScene, setWorkspaceHooks, state } from '../store';
 import { deepClone, newDocumentId } from '../document/DocumentFactory';
 import { documentToBlob, safeFileName } from '../document/DocumentSerializer';
 import type {
@@ -17,7 +18,7 @@ import type {
   SaveReason,
 } from '../document/ExperimentDocument';
 import { AutoSaveManager, type SaveStatusInfo } from '../persistence/AutoSaveManager';
-import { createPersistenceAdapter } from '../persistence/IndexedDbAdapter';
+import { createPersistenceAdapter, onStorageDegraded } from '../persistence/IndexedDbAdapter';
 import { DocumentRepository } from '../persistence/DocumentRepository';
 import type { ImportSource, PersistenceAdapter } from '../persistence/PersistenceAdapter';
 import { RecoveryManager } from '../persistence/RecoveryManager';
@@ -35,7 +36,8 @@ import {
   type TabView,
   type WorkspaceView,
 } from './TabManager';
-import { loadSession, saveSession } from './WorkspaceSession';
+import { loadAutoSave, loadSession, persistAutoSave, saveSession } from './WorkspaceSession';
+import { TEMPLATE_BY_ID } from '../templates';
 
 function downloadBlob(name: string, blob: Blob): void {
   if (typeof document === 'undefined') return;
@@ -61,6 +63,8 @@ export class WorkspaceManager {
   private recentTimer: ReturnType<typeof setTimeout> | null = null;
   private flushing = false;
   private initialized = false;
+  /** 切换标签的单飞令牌：只有最后一次点击有权改动活动文档 */
+  private activationToken = 0;
 
   constructor(adapter: PersistenceAdapter = createPersistenceAdapter()) {
     this.repository = new DocumentRepository(adapter);
@@ -80,8 +84,30 @@ export class WorkspaceManager {
   async init(): Promise<void> {
     if (this.initialized) return;
     this.initialized = true;
+    try {
+      await this.initWorkspace();
+    } catch (err) {
+      /**
+       * 过去只要有一个文档读失败，init 就整体 reject，view.ready 永远 false：
+       * 界面停在白屏上，用户既看不到错误也拿不到任何恢复入口。
+       */
+      console.error('[PhysicsDemo] 工作区初始化失败：', err);
+      this.view.notice = `工作区初始化失败：${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      this.view.ready = true;
+      this.persistSession();
+    }
+  }
 
+  private async initWorkspace(): Promise<void> {
     const crashed = this.recovery.startSession();
+    // 自动保存开关是用户偏好：刷新后不能悄悄恢复成「开启」
+    this.view.autoSaveEnabled = loadAutoSave();
+    onStorageDegraded((reason) => {
+      this.view.saveState = 'error';
+      this.view.saveError = reason;
+      this.view.notice = `浏览器存储不可用（${reason}），本次修改只保存在内存中，关闭页面会丢失`;
+    });
     setWorkspaceHooks({
       onDirty: (reason) => this.onDirty(reason),
       onSuspend: () => {
@@ -95,23 +121,58 @@ export class WorkspaceManager {
       () => this.captureActive(),
       () => state.running
     );
+    /**
+     * 标签上的运行状态点曾经永远停在「已暂停」：全库只有 makeTab 与 activate 写过它。
+     * 让它跟着真实播放状态走，切标签后自动就是暂停态。
+     */
+    watch(
+      () => state.running,
+      (running) => {
+        const tab = activeTab(this.view);
+        if (!tab) return;
+        tab.status = running ? 'running' : state.time > 1e-9 ? 'paused' : 'stopped';
+      },
+      { flush: 'sync' }
+    );
     await this.refreshRecent();
 
     const session = loadSession();
     if (session) {
+      const broken: string[] = [];
       for (const id of session.tabOrder) {
-        const doc = await this.documents.load(id);
-        if (!doc) continue;
+        const doc = await this.loadDocumentSafe(id);
+        if (!doc) {
+          broken.push(id);
+          continue;
+        }
         addTab(this.view, this.makeTab(doc));
       }
-      const activeId =
+      const preferredId =
         session.activeDocumentId && tabOf(this.view, session.activeDocumentId)
           ? session.activeDocumentId
           : this.view.tabs[0]?.id ?? null;
-      if (activeId) {
-        this.view.activeId = activeId;
-        const doc = await this.documents.load(activeId);
-        if (doc) this.runtime.load(doc);
+      const candidates = preferredId
+        ? [preferredId, ...this.view.tabs.map((t) => t.id).filter((id) => id !== preferredId)]
+        : [];
+      for (const id of candidates) {
+        const doc = await this.loadDocumentSafe(id);
+        if (!doc) {
+          removeTab(this.view, id);
+          this.documents.remove(id);
+          broken.push(id);
+          continue;
+        }
+        this.view.activeId = id;
+        // 装载失败（场景被引擎拒绝）时不能把标签留给一个不存在的引擎状态：
+        // 摘掉该标签换下一个，全部失败再走下面的空白实验兜底。
+        if (await this.runtime.load(doc)) break;
+        this.view.activeId = null;
+        removeTab(this.view, id);
+        this.documents.remove(id);
+        broken.push(id);
+      }
+      if (broken.length) {
+        this.view.notice = `有 ${broken.length} 个实验文件已损坏或丢失，已跳过；其余标签正常打开`;
       }
     }
 
@@ -120,21 +181,30 @@ export class WorkspaceManager {
       await this.documents.persist(doc, 'manual');
       addTab(this.view, this.makeTab(doc));
       this.view.activeId = doc.id;
-      this.runtime.resetTo(doc);
+      await this.runtime.resetTo(doc);
       await this.refreshRecent();
     }
 
     if (crashed) {
-      const offer = await this.recovery.offer();
+      const openIds = this.view.tabs.map((t) => t.documentId);
+      const offer = await this.recovery.offer(openIds);
       if (offer) {
         this.recoveryDoc = offer.doc;
         this.view.recoveryTitle = offer.doc.title;
         this.view.recoveryAt = offer.at;
       }
     }
-    this.view.ready = true;
     this.view.saveState = 'saved';
-    this.persistSession();
+  }
+
+  /** 单份文档的读取失败不能拖垮整个工作区：记录原因并跳过 */
+  private async loadDocumentSafe(id: string): Promise<ExperimentDocument | null> {
+    try {
+      return await this.documents.load(id);
+    } catch (err) {
+      console.warn(`[PhysicsDemo] 实验 ${id} 读取失败，已跳过：`, err);
+      return null;
+    }
   }
 
   private makeTab(doc: ExperimentDocument): TabView {
@@ -211,6 +281,12 @@ export class WorkspaceManager {
   captureActive(): ExperimentDocument | null {
     const id = this.view.activeId;
     if (!id) return null;
+    /**
+     * 正在装载另一份文档时绝不能捕获：
+     * state.scene 已经换成了目标文档，而 state.frame / state.time 还停在旧文档的最后一帧，
+     * 这一笔合并会把旧文档的受力状态写进新文档。
+     */
+    if (isRestoring()) return null;
     const doc = this.documents.get(id);
     if (!doc) return null;
     const next = this.runtime.snapshot(doc);
@@ -220,23 +296,57 @@ export class WorkspaceManager {
 
   /* ---------------- 标签操作 ---------------- */
 
+  /**
+   * 切换标签。
+   *
+   * 单飞 + 令牌：连续快速点两个标签时，两次调用会各自 await 保存与装载，
+   * 后完成的那次可能把先完成的结果覆盖掉，甚至把 A 文档的状态写进 B。
+   * 这里用自增令牌保证「最后一次点击生效」，中途发现被超越就直接退出。
+   * 任何一步失败都不改 activeId，并尝试把引擎重新装回原文档。
+   */
   async activate(id: string): Promise<void> {
     if (id === this.view.activeId || !tabOf(this.view, id)) return;
+    const token = ++this.activationToken;
+    const previousId = this.view.activeId;
+
+    // 0) 结算未提交的拖动：否则 suspend 会留在旧文档上，旧文档从此不再自动保存
+    abortPendingEdit();
+
     // 1) 切换前确保当前数据已经持久化
     const current = this.captureActive();
     if (current) await this.autosave.saveNow(current, 'switch');
+    if (token !== this.activationToken) return;
+
     // 2) 目标文档装载进唯一的活动引擎（内部自动暂停）
-    const doc = await this.documents.load(id);
+    const doc = await this.loadDocumentSafe(id);
+    if (token !== this.activationToken) return;
     if (!doc) {
-      this.view.notice = `实验 ${id} 已不在库中`;
+      this.view.notice = '该实验已不在库中，已保留当前标签';
+      await this.restoreActive(previousId, token);
       return;
     }
-    this.runtime.load(doc);
+
+    const ok = await this.runtime.load(doc);
+    if (token !== this.activationToken) return;
+    if (!ok) {
+      this.view.notice = `无法恢复「${doc.title}」，已停留在原标签`;
+      await this.restoreActive(previousId, token);
+      return;
+    }
+
     this.view.activeId = id;
     const tab = tabOf(this.view, id);
     if (tab) tab.status = 'paused';
     this.view.contextMenu = null;
     this.persistSession();
+  }
+
+  /** 装载失败后的回退：把引擎装回原来的文档，保证「界面上的标签」与「引擎里的文档」一致 */
+  private async restoreActive(previousId: string | null, token: number): Promise<void> {
+    if (!previousId || token !== this.activationToken) return;
+    const prev = await this.loadDocumentSafe(previousId);
+    if (!prev || token !== this.activationToken) return;
+    await this.runtime.load(prev);
   }
 
   async createBlank(): Promise<void> {
@@ -259,8 +369,19 @@ export class WorkspaceManager {
     this.view.notice = '已从当前实验复制（对象 ID 全部重新生成）';
   }
 
+  async createFromTemplate(id: string): Promise<void> {
+    const tpl = TEMPLATE_BY_ID[id];
+    if (!tpl) return;
+    const doc = this.documents.createFromTemplate(tpl);
+    await this.documents.persist(doc, 'manual');
+    addTab(this.view, this.makeTab(doc));
+    await this.activate(doc.id);
+    this.view.newMenuOpen = false;
+    this.view.notice = `已打开模板「${tpl.name}」· ${tpl.expect}`;
+  }
+
   async rename(id: string, title: string): Promise<void> {
-    const doc = await this.documents.load(id);
+    const doc = await this.loadDocumentSafe(id);
     if (!doc) return;
     const clean = title.trim().slice(0, 80) || doc.title;
     doc.title = clean;
@@ -283,30 +404,54 @@ export class WorkspaceManager {
   async closeTab(id: string): Promise<void> {
     const index = this.view.tabs.findIndex((t) => t.id === id);
     if (index < 0) return;
+    let saved = true;
     if (id === this.view.activeId) {
+      abortPendingEdit();
       const doc = this.captureActive();
-      if (doc) await this.autosave.saveNow(doc, 'close');
+      if (doc) saved = await this.autosave.saveNow(doc, 'close');
+    } else {
+      /**
+       * 非活动标签过去不落盘就直接删掉工作副本，
+       * 而它挂起的防抖写入还会在之后把旧快照写回去：宁可先保存，也不要有孤儿写入。
+       */
+      const pending = this.documents.get(id);
+      if (pending && tabOf(this.view, id)?.dirty) saved = await this.autosave.saveNow(pending, 'close');
+    }
+    /**
+     * 保存失败时绝不能继续关标签：removeTab 会删掉工作副本，forget 又会清掉待写任务
+     * 与重试状态，用户刚做的修改就再也找不回来了。保留标签，让用户重试或导出。
+     */
+    if (!saved) {
+      this.view.notice = '保存失败，标签未关闭；请检查存储状态后重试，或先导出备份';
+      return;
     }
     removeTab(this.view, id);
     this.documents.remove(id);
+    // 这个文档已经不在工作区：清掉它的待写任务与缓存（含撤销栈、轨迹、整帧状态）
+    this.autosave.forget(id);
+    this.repository.evict(id);
     this.view.contextMenu = null;
+    let loaded = true;
     if (this.view.activeId === id) {
       const next = this.view.tabs[Math.min(index, this.view.tabs.length - 1)] ?? null;
       this.view.activeId = next?.id ?? null;
       if (next) {
-        const doc = await this.documents.load(next.documentId);
-        if (doc) this.runtime.load(doc);
+        const doc = await this.loadDocumentSafe(next.documentId);
+        // 装载失败必须说出来：否则「标签写着 A、引擎里是别的东西」，后面所有编辑都写错文档
+        loaded = doc ? await this.runtime.load(doc) : false;
       } else {
         // 永远保留至少一个标签，避免画布没有活动文档
         const blank = this.documents.createBlank(this.nextTitle());
         await this.documents.persist(blank, 'manual');
         addTab(this.view, this.makeTab(blank));
         this.view.activeId = blank.id;
-        this.runtime.resetTo(blank);
+        loaded = await this.runtime.resetTo(blank);
       }
     }
     this.persistSession();
-    this.view.notice = '标签已关闭；磁盘上的实验文件仍然保留';
+    this.view.notice = loaded
+      ? '标签已关闭；磁盘上的实验文件仍然保留'
+      : '标签已关闭，但相邻实验装载失败：请重新点击该标签重试';
   }
 
   async closeOthers(id: string): Promise<void> {
@@ -394,9 +539,9 @@ export class WorkspaceManager {
       await this.activate(id);
       return;
     }
-    const doc = await this.documents.load(id);
+    const doc = await this.loadDocumentSafe(id);
     if (!doc) {
-      this.view.notice = '未找到该实验文件';
+      this.view.notice = '未找到该实验文件（可能已损坏或被删除）';
       return;
     }
     addTab(this.view, this.makeTab(doc));
@@ -410,7 +555,12 @@ export class WorkspaceManager {
       this.view.notice = '该实验仍在标签中打开，请先关闭标签再删除文件';
       return false;
     }
-    await this.repository.delete(id);
+    try {
+      await this.repository.delete(id);
+    } catch (err) {
+      this.view.notice = `删除失败：${err instanceof Error ? err.message : String(err)}`;
+      return false;
+    }
     await this.refreshRecent();
     this.view.notice = '已删除实验文件（其它标签不受影响）';
     return true;
@@ -436,7 +586,17 @@ export class WorkspaceManager {
 
   setAutoSave(enabled: boolean): void {
     this.view.autoSaveEnabled = enabled;
+    persistAutoSave(enabled);
     this.view.notice = enabled ? '自动保存已开启' : '自动保存已暂停';
+  }
+
+  /**
+   * 是否存在尚未落盘的修改（关闭窗口提示 / 异常退出标记共用）。
+   * 蓝点只代表「改动过」，排队中的写入也算未落盘。
+   */
+  hasUnsaved(): boolean {
+    if (this.view.tabs.some((t) => t.dirty || t.saveState === 'error')) return true;
+    return this.autosave.getStatus().pendingIds.length > 0;
   }
 
   activeDocument(): ExperimentDocument | null {

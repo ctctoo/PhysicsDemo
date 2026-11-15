@@ -5,12 +5,11 @@
  * - scene 沿用项目已有的 Scene / Entity / CoordinateSystem / BodyState 模型，
  *   不为了标签页重新发明一套物理对象；scene.entities 即 bodies + tracks，
  *   scene.coordinateSystems 即坐标系标注实体。
- * - 除了设计态场景，文档还必须保存物理环境、仿真状态、视口、显示配置、
- *   UI 选择态，以及恢复确定性重放所需的 runtime（t=0 关键场景、基线、
- *   独立撤销/重做栈、引擎步号）。否则「重新打开实验」会丢掉坐标系、
- *   受力分析配置与已经跑到的时刻。
- * - runtime 是内部恢复数据，随文档一起持久化；导出的 .physdemo 也包含它，
- *   因此导入后能直接回到保存瞬间的暂停态。
+ * - 除了设计态场景，文档还必须保存物理环境、视口、显示配置、UI 选择态，
+ *   以及按文档隔离的撤销 / 重做历史。否则「重新打开实验」会丢掉坐标系、
+ *   受力分析配置或历史。
+ * - 保存语义统一为「打开即回到 t=0 编辑态」：不保存也不恢复运行时刻、
+ *   末帧或 t=0 关键场景。旧版本文件里的这些字段仍可读取，但不再写入新文件。
  */
 import type { BodyState, Scene, SceneMode, Vec2Model } from '../types';
 import type { FbdSettings, LinkViewData, PhysicsSnapshot } from '../physics-state';
@@ -44,9 +43,10 @@ export interface DocumentPhysics {
 export type SimulationStatus = 'running' | 'paused' | 'stopped';
 
 export interface DocumentSimulation {
+  /** 兼容旧文件；新保存固定写 0，打开时从 t=0 重建 */
   currentTime: number;
   status: SimulationStatus;
-  /** 物体当前的位置、速度、角速度等（按实体 id 索引） */
+  /** 兼容旧文件；新保存固定写空对象 */
   bodyStates: Record<string, BodyRuntimeState>;
   /** 可恢复仿真的检查点（AutoSaveManager 生成） */
   checkpointId?: string;
@@ -70,7 +70,7 @@ export interface DocumentDisplay {
 
 export interface DocumentUi {
   mode: SceneMode;
-  inspectorTab: 'props' | 'motion' | 'force';
+  inspectorTab: 'props' | 'motion' | 'force' | 'chart';
   fbd: FbdSettings;
   selectedId: string | null;
   selectedCoordId: string | null;
@@ -81,23 +81,27 @@ export interface DocumentUi {
   coordDraft: { origin: Vec2Model; rotation: number; moved: boolean } | null;
 }
 
-/** 恢复「单活动物理引擎」所需的全部内部状态，按文档独立维护 */
+/** 按文档维护的运行时恢复数据；打开时只使用 baseline / 历史 / 显示配置 */
 export interface DocumentRuntime {
   /** 重置基线（reset() 回到它） */
   baseline: Scene;
-  /** t=0 关键快照，确定性重放永远从它出发 */
+  /** 兼容旧文件；新保存固定写 null，不再随文件保存 t=0 快照 */
   simulationScene: Scene | null;
-  /** 引擎当前所处步号 */
+  /** 兼容旧文件；新保存固定写 0 */
   engineIndex: number;
-  /** 当前冻结帧（保存瞬间的受力数据；恢复时仍以确定性重放结果为准） */
-  frame: PhysicsSnapshot | null;
+  /** 兼容旧文件；新文件不写冻结帧 */
+  frame?: PhysicsSnapshot | null;
   /** 每个文档独立的撤销 / 重做历史栈 */
   undo: string[];
   redo: string[];
+  /** 兼容旧文件；新保存固定写空数组 */
   trail: Vec2Model[];
-  linkViews: Record<string, LinkViewData>;
-  states: Record<string, BodyState>;
+  /** 兼容旧文件；由帧派生的视图数据不落盘 */
+  linkViews?: Record<string, LinkViewData>;
+  states?: Record<string, BodyState>;
+  /** 兼容旧文件；新保存固定写 0 */
   recordedTime: number;
+  /** 时间轴初始跨度（显示偏好） */
   timelineSpan: number;
   scrubbing: boolean;
   running: boolean;

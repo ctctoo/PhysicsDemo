@@ -79,6 +79,9 @@ body {
   align-items: center;
   gap: 4px;
   font-family: inherit;
+  /* 标签不允许换行：容器变窄时工具条整体折行，而不是把字挤成两行溢出按钮 */
+  white-space: nowrap;
+  flex: none;
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 
@@ -153,4 +156,25 @@ body {
   color: var(--text-3);
   line-height: 1.6;
   padding: 4px 12px 10px;
+}
+
+/*
+ * 统一键盘焦点环。
+ * 只在 :focus-visible 时出现，鼠标点击不会冒出蓝框；输入框改用边框高亮，避免双环。
+ */
+:where(button, a[href], input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.field-row input:focus-visible,
+.field-row select:focus-visible {
+  outline: none;
+}
+
+/* 窄屏：两侧面板收窄到最小值后不再压缩画布，避免画布宽度变负 */
+@media (max-width: 900px) {
+  .app-body {
+    grid-template-columns: 120px minmax(240px, 1fr) 220px;
+  }
 }

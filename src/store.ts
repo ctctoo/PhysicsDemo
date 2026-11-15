@@ -3,7 +3,8 @@ import { PhysicsEngine } from './physics';
 import { SnapshotTimeline } from './snapshot';
 import { bodyStatesOf, defaultFbdSettings, linkViewsOf } from './physics-state';
 import type { FbdSettings, ImpactEvent, LinkViewData, PhysicsBody, PhysicsSnapshot } from './physics-state';
-import { clone, createDefaultScene, createEntity, entityBounds, hitTest, uid } from './scene';
+import { clone, createDefaultScene, createEntity, endBodyId, entityBounds, hasExplicitEnds, hitTestAtFrame, linkEnds, moveEntityBy, syncLinkGeometry, uid } from './scene';
+import { clampParam } from './params';
 import { createCoordinateSystem, normalizeRotation, snapAngle } from './coordinates';
 import type { CoordinateSystem } from './coordinates';
 import type { BodyState, Entity, EntityType, Scene, SceneMode, Vec2Model } from './types';
@@ -44,7 +45,7 @@ export const state = reactive({
   /** 当前活动帧（markRaw：帧是纯数据，不需要深度响应式代理） */
   frame: null as PhysicsSnapshot | null,
   fbd: defaultFbdSettings() as FbdSettings,
-  inspectorTab: 'props' as 'props' | 'motion' | 'force',
+  inspectorTab: 'props' as 'props' | 'motion' | 'force' | 'chart',
   /** 坐标系工具：创建模式 / 当前选中的坐标系 / 两步创建的中间态 */
   coordTool: false,
   selectedCoordId: null as string | null,
@@ -75,23 +76,27 @@ export interface WorkspaceHooks {
 }
 
 let hooks: WorkspaceHooks = { onDirty: () => {}, onSuspend: () => {}, onResume: () => {} };
-let suppressDirty = false;
+/**
+ * 抑制深度而不是布尔：切换标签时 WorkspaceManager 与 store 会各自包一层，
+ * 布尔值被内层的 finally 提前置回 false，外层的抑制立刻失效。
+ */
+let suppressDepth = 0;
 
 export function setWorkspaceHooks(next: WorkspaceHooks): void {
   hooks = next;
 }
 
 export function markDirty(reason: SaveReason = 'edit'): void {
-  if (!suppressDirty) hooks.onDirty(reason);
+  if (suppressDepth === 0) hooks.onDirty(reason);
 }
 
 /** 装载文档期间暂停脏标记：恢复动作本身不是「用户修改」 */
 export function withSuppressedDirty(fn: () => void): void {
-  suppressDirty = true;
+  suppressDepth += 1;
   try {
     fn();
   } finally {
-    suppressDirty = false;
+    suppressDepth = Math.max(0, suppressDepth - 1);
   }
 }
 
@@ -109,6 +114,7 @@ export function setDisplayFlag(
   value: boolean | number | string
 ): void {
   (state as unknown as Record<string, unknown>)[key] = value;
+  bumpRender();
   markDirty('display');
 }
 
@@ -170,6 +176,16 @@ export function endEdit(): void {
   if (changed) markDirty('edit');
 }
 
+/**
+ * 切换 / 关闭标签前结算未提交的连续编辑。
+ * beginEdit 的 onSuspend 挂在「当时的 activeId」上：拖拽中途切走，
+ * resume 会落到新文档，旧文档就永远处于「暂停自动保存」状态。
+ */
+export function abortPendingEdit(): void {
+  if (pendingSnapshot === null) return;
+  endEdit();
+}
+
 function applySnapshot(json: string): void {
   const parsed = JSON.parse(json) as { scene: Scene; sel: string | null };
   state.scene = parsed.scene;
@@ -186,21 +202,69 @@ function applySnapshot(json: string): void {
 
 /** 重命名 / 显示配置等不涉及历史的改动，也统一走它通知工作区 */
 export function markViewportDirty(): void {
+  bumpRender();
   markDirty('viewport');
 }
 
 export function undo(): void {
-  if (!undoStack.length) return;
-  redoStack.push(snap());
-  applySnapshot(undoStack.pop() as string);
+  if (restoring || !undoStack.length) return;
+  // 运行中撤销会把引擎换掉：先正式暂停，避免「时间轴还在跑、场景已经变了」
+  if (state.running) pause();
+  const json = undoStack[undoStack.length - 1];
+  const before = snap();
+  try {
+    applySnapshot(json);
+  } catch {
+    // 历史快照可能来自旧版本或外部导入：丢弃这一条，不让整个界面崩掉
+    undoStack.pop();
+    syncCounts();
+    state.status = '撤销失败：历史快照已损坏，已丢弃该条';
+    return;
+  }
+  undoStack.pop();
+  redoStack.push(before);
   syncCounts();
 }
 
 export function redo(): void {
-  if (!redoStack.length) return;
-  undoStack.push(snap());
-  applySnapshot(redoStack.pop() as string);
+  if (restoring || !redoStack.length) return;
+  if (state.running) pause();
+  const json = redoStack[redoStack.length - 1];
+  const before = snap();
+  try {
+    applySnapshot(json);
+  } catch {
+    redoStack.pop();
+    syncCounts();
+    state.status = '重做失败：历史快照已损坏，已丢弃该条';
+    return;
+  }
+  redoStack.pop();
+  undoStack.push(before);
   syncCounts();
+}
+
+/* ---------------- 渲染失效信号 ---------------- */
+
+/**
+ * 画布渲染的唯一失效信号。
+ * 画布是 Canvas 2D 手绘，没有虚拟 DOM 帮它判断「要不要重画」；
+ * 用一个单调递增的版本号代替每帧全量重绘：任何会改变画面的写入都要 bumpRender()。
+ * 这里是普通模块变量而不是 reactive：渲染循环每帧轮询它，不需要响应式代理开销。
+ */
+let renderRev = 0;
+
+export function bumpRender(): void {
+  renderRev += 1;
+}
+
+export function renderRevision(): number {
+  return renderRev;
+}
+
+/** 已录制的快照序列（只读）：曲线图按时间绘制 v-t / x-t / a-t / E-t */
+export function recordedFrames(): readonly PhysicsSnapshot[] {
+  return timeline.all;
 }
 
 /* ---------------- 选择 ---------------- */
@@ -212,7 +276,11 @@ export function selectedEntity(): Entity | null {
 /** 当前活动帧中被选中的刚体（受力分析唯一的数据入口） */
 export function selectedBody(): PhysicsBody | null {
   const id = state.selectedId;
-  return id ? state.frame?.bodies[id] ?? null : null;
+  if (!id) return null;
+  const bodies = state.frame?.bodies;
+  if (!bodies) return null;
+  // 单摆等"一个组件内部生成刚体"的组件：按 <id>#bob 约定找到它的摆球
+  return bodies[id] ?? bodies[`${id}#bob`] ?? null;
 }
 
 export function select(id: string | null): void {
@@ -222,10 +290,12 @@ export function select(id: string | null): void {
   state.trail = [];
   state.snapHint = null;
   state.fbd.selectedForceId = null;
+  bumpRender();
 }
 
 export function selectVertex(index: number | null): void {
   state.selectedVertex = index;
+  bumpRender();
 }
 
 /* ---------------- 坐标系（标注实体，不进物理世界） ---------------- */
@@ -244,6 +314,7 @@ export function selectedCoordinateSystem(): CoordinateSystem | null {
 export function setCoordTool(on: boolean): void {
   state.coordTool = on;
   state.coordDraft = null;
+  bumpRender();
   if (on) {
     state.inspectorTab = 'props';
     state.status = '坐标系：单击定原点，拖动定 X 轴方向（Shift 吸附 15°）';
@@ -253,6 +324,7 @@ export function setCoordTool(on: boolean): void {
 /** 第一步：按下时确定原点 */
 export function beginCoordDraft(origin: Vec2Model): void {
   state.coordDraft = { origin: { x: origin.x, y: origin.y }, rotation: 0, moved: false };
+  bumpRender();
 }
 
 /** 第二步：拖动确定 X 轴正方向 */
@@ -261,6 +333,7 @@ export function updateCoordDraft(rotation: number, shift = false): void {
   if (!d) return;
   d.rotation = normalizeRotation(shift ? snapAngle(rotation, 15) : rotation);
   d.moved = true;
+  bumpRender();
 }
 
 export function commitCoordDraft(): void {
@@ -286,6 +359,7 @@ export function cancelCoordDraft(): void {
   state.coordDraft = null;
   state.coordTool = false;
   state.status = '已取消';
+  bumpRender();
 }
 
 export function selectCoord(id: string | null): void {
@@ -295,6 +369,7 @@ export function selectCoord(id: string | null): void {
     state.selectedVertex = null;
     state.inspectorTab = 'props';
   }
+  bumpRender();
 }
 
 export type CoordPatch = Omit<Partial<CoordinateSystem>, 'display' | 'scale'> & {
@@ -316,6 +391,7 @@ export function patchCoordinateSystem(patch: CoordPatch, history = true): void {
     withHistory(apply);
     touch();
   } else apply();
+  bumpRender();
 }
 
 export function removeCoordinateSystem(id?: string): void {
@@ -333,6 +409,7 @@ export function removeCoordinateSystem(id?: string): void {
 }
 
 export function setSmooth(value: boolean): void {
+  if (frozenEditBlocked()) return;
   state.smooth = value;
   rebuild();
   markDirty('display');
@@ -341,6 +418,7 @@ export function setSmooth(value: boolean): void {
 export function setSnap(value: boolean): void {
   state.snap = value;
   if (!value) state.snapHint = null;
+  bumpRender();
   markDirty('display');
 }
 
@@ -357,6 +435,8 @@ function publishFrame(frame: PhysicsSnapshot | null): void {
   state.time = frame?.timestamp ?? 0;
   state.states = bodyStatesOf(frame);
   state.linkViews = linkViewsOf(frame);
+  // 画面、时间轴读数、受力面板都派生自这一帧：发布即失效
+  bumpRender();
 }
 
 function setRecorded(index: number): void {
@@ -424,9 +504,22 @@ export function hasSimulation(): boolean {
   return engine.active && (timeline.length > 1 || state.running || state.time > 1e-9);
 }
 
+/**
+ * 冻结态编辑守卫：有可检视仿真时场景只读。
+ * 画布点击早已按 hasSimulation 分流，但键盘、属性面板、组件库仍能改场景并 rebuild()，
+ * 一步就把用户正在观察的仿真换回 t=0。所有改场景的入口统一先问这里。
+ * 显示开关、坐标系标注与文件/标签操作不影响物理世界，不经过此守卫。
+ */
+export function frozenEditBlocked(): boolean {
+  if (restoring || !hasSimulation()) return false;
+  state.status = '已运行过仿真：按 R 重置回编辑态后才能修改';
+  return true;
+}
+
 /* ---------------- 运行控制 ---------------- */
 
 export function play(): void {
+  if (restoring) return;
   if (!engine.active || !timeline.length) rebuild();
   const target = state.frame?.index ?? engineIndex;
   if (target !== engineIndex) restoreTo(target);
@@ -454,6 +547,15 @@ export function togglePlay(): void {
 }
 
 export function stepOnce(): void {
+  if (restoring) return;
+  /**
+   * 运行中单步会把 running 静默置为 false：界面上「单步按钮置灰」与快捷键
+   * 必须给同一个答案，否则按 `.` 就像程序自己停了。
+   */
+  if (state.running) {
+    state.status = '运行中无法单步，请先暂停 (Space)';
+    return;
+  }
   if (!engine.active || !timeline.length) rebuild();
   const current = state.frame?.index ?? engineIndex;
   if (current !== engineIndex) restoreTo(current);
@@ -471,6 +573,7 @@ export function stepOnce(): void {
  * 松手 / 点击时 commit=true，把引擎一并复原到该时刻并截断旧未来。
  */
 export function seekToTime(t: number, commit = true): void {
+  if (restoring) return;
   if (!engine.active || !timeline.length) rebuild();
   const step = fixedStep();
   const wanted = Math.max(0, Math.round(t / step));
@@ -525,18 +628,25 @@ export function toggleAnalysis(): void {
   markDirty('display');
 }
 
+/**
+ * 重置回「编辑态」。
+ * 单键 R 就能触发，所以必须进历史栈——否则误按一次就把整个场景的编辑工作抹掉。
+ */
 export function reset(): void {
+  if (restoring) return;
   state.running = false;
-  state.scene = clone(baseline);
-  if (state.selectedId && !state.scene.entities.some((e) => e.id === state.selectedId)) {
-    state.selectedId = null;
-  }
-  if (state.selectedCoordId && !coordinateSystems().some((c) => c.id === state.selectedCoordId)) {
-    state.selectedCoordId = null;
-  }
-  state.coordTool = false;
-  state.coordDraft = null;
-  state.fbd.selectedForceId = null;
+  withHistory(() => {
+    state.scene = clone(baseline);
+    if (state.selectedId && !state.scene.entities.some((e) => e.id === state.selectedId)) {
+      state.selectedId = null;
+    }
+    if (state.selectedCoordId && !coordinateSystems().some((c) => c.id === state.selectedCoordId)) {
+      state.selectedCoordId = null;
+    }
+    state.coordTool = false;
+    state.coordDraft = null;
+    state.fbd.selectedForceId = null;
+  });
   rebuild();
   state.status = '就绪';
   markDirty('edit');
@@ -544,14 +654,15 @@ export function reset(): void {
 
 function pushTrail(): void {
   if (!state.showTrail || !state.selectedId) return;
-  const b = state.frame?.bodies[state.selectedId];
+  const bodies = state.frame?.bodies;
+  const b = bodies?.[state.selectedId] ?? bodies?.[`${state.selectedId}#bob`];
   if (!b) return;
   state.trail.push({ x: b.position.x, y: b.position.y });
   if (state.trail.length > 600) state.trail.shift();
 }
 
 export function tick(dtSeconds: number): void {
-  if (!state.running) return;
+  if (restoring || !state.running) return;
   if (!engine.active || !timeline.length) rebuild();
   const current = state.frame?.index ?? engineIndex;
   if (current !== engineIndex) restoreTo(current);
@@ -559,11 +670,14 @@ export function tick(dtSeconds: number): void {
   const step = fixedStep();
   let acc = dtSeconds * state.speed;
   let guard = 0;
+  // 步数上限随本次要补的仿真时长走：隐藏预览被节流到 ~1Hz 时，一个 tick 可能要
+  // 补满 1s（≈240 步），固定 40 步会把仿真拖成慢放。绝对上限 600 步防螺旋失控。
+  const maxSteps = Math.min(600, Math.ceil(acc / step) + 1);
   /** 一个渲染帧内可能跑多个物理步，碰撞往往发生在中间步；
    *  只发布最后一步的话，碰撞帧永远轮不到被展示，特效与读数都会丢失。
    *  这里把本帧内所有步的碰撞事件合并，挂到发布帧上。 */
   const pendingImpacts: ImpactEvent[] = [];
-  while (acc >= step && guard < 40) {
+  while (acc >= step && guard < maxSteps) {
     engine.step(step);
     const snap = engine.snapshot(engineIndex + 1, (engineIndex + 1) * step);
     timeline.append(snap);
@@ -572,10 +686,17 @@ export function tick(dtSeconds: number): void {
     acc -= step;
     guard += 1;
   }
-  publishFrame(timeline.last());
-  if (pendingImpacts.length && state.frame) {
-    state.frame.impacts = pendingImpacts;
-  }
+  /**
+   * 合并后的碰撞事件只能进入「本次渲染帧」。
+   * 过去直接写回 timeline.last().impacts，会把前后多个物理步的碰撞永久写进
+   * 那一帧的快照；回拖时间轴到该帧时，所有这些碰撞会同时显示。
+   */
+  const lastFrame = timeline.last();
+  publishFrame(
+    pendingImpacts.length && lastFrame
+      ? { ...lastFrame, impacts: pendingImpacts }
+      : lastFrame
+  );
   pushTrail();
 
   if (engine.outOfBounds) {
@@ -587,6 +708,7 @@ export function tick(dtSeconds: number): void {
 /* ---------------- 场景编辑 ---------------- */
 
 export function addEntity(type: EntityType): void {
+  if (frozenEditBlocked()) return;
   const entity = createEntity(type, 3, 6.2);
   const spot = findSpot(entity);
   shiftEntity(entity, spot.x - entity.x, spot.y - entity.y);
@@ -601,6 +723,8 @@ export function addEntity(type: EntityType): void {
 
 function findSpot(entity: Entity): { x: number; y: number } {
   if (entity.type === 'ground') return { x: 9, y: 1.6 };
+  // 场区本来就该罩住其他组件，按"空位"摆放反而摆不进去
+  if (entity.type === 'efield') return { x: 8.5, y: 6 };
   const others = state.scene.entities.map((e) => entityBounds(e));
   const candidates: { x: number; y: number }[] = [];
   for (let y = 8.5; y >= 2; y -= 1.5) {
@@ -621,12 +745,11 @@ function findSpot(entity: Entity): { x: number; y: number } {
 }
 
 function shiftEntity(e: Entity, dx: number, dy: number): void {
-  e.x += dx;
-  e.y += dy;
-  if (e.points) e.points = e.points.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+  moveEntityBy(e, dx, dy);
 }
 
 export function removeSelected(): void {
+  if (frozenEditBlocked()) return;
   if (state.selectedCoordId) {
     removeCoordinateSystem();
     return;
@@ -644,6 +767,7 @@ export function removeSelected(): void {
 }
 
 export function deleteSelectedVertex(): boolean {
+  if (frozenEditBlocked()) return false;
   const entity = selectedEntity();
   const index = state.selectedVertex;
   if (!entity || entity.type !== 'track' || !entity.points || index === null) return false;
@@ -665,7 +789,7 @@ export function copySelected(): void {
 }
 
 export function pasteClipboard(): void {
-  if (!clipboard) return;
+  if (frozenEditBlocked() || !clipboard) return;
   const entity = clone(clipboard);
   entity.id = uid(entity.type);
   shiftEntity(entity, 0.6, -0.4);
@@ -680,6 +804,7 @@ export function pasteClipboard(): void {
 }
 
 export function nudgeSelected(dx: number, dy: number): void {
+  if (restoring || frozenEditBlocked()) return;
   const cs = selectedCoordinateSystem();
   if (cs) {
     withHistory(() => {
@@ -704,17 +829,34 @@ export function nudgeSelected(dx: number, dy: number): void {
 }
 
 export function updateParam(key: string, value: number | string | boolean): void {
+  if (frozenEditBlocked()) return;
   const entity = selectedEntity();
   if (!entity) return;
-  if (entity.params[key] === value) return;
+  const next = typeof value === 'number' ? clampParam(entity.type, key, value) : value;
+  if (entity.params[key] === next) return;
   withHistory(() => {
-    entity.params[key] = value;
+    entity.params[key] = next;
+  });
+  touch();
+  rebuild();
+}
+
+/** 对指定实体写参数（用于「把环内小球初速设为临界值」这类跨实体操作） */
+export function updateEntityParam(id: string, key: string, value: number | string | boolean): void {
+  if (frozenEditBlocked()) return;
+  const entity = state.scene.entities.find((e) => e.id === id);
+  if (!entity) return;
+  const next = typeof value === 'number' ? clampParam(entity.type, key, value) : value;
+  if (entity.params[key] === next) return;
+  withHistory(() => {
+    entity.params[key] = next;
   });
   touch();
   rebuild();
 }
 
 export function updateTransform(key: 'x' | 'y' | 'rotation', value: number): void {
+  if (frozenEditBlocked()) return;
   const entity = selectedEntity();
   if (!entity || entity[key] === value) return;
   withHistory(() => {
@@ -724,16 +866,58 @@ export function updateTransform(key: 'x' | 'y' | 'rotation', value: number): voi
   rebuild();
 }
 
+/**
+ * 面板里设置弹簧/绳某端的连接方式。
+ *   ''     = 固定在该点（不随任何物体移动）
+ *   bodyId = 跟随该物体（球/滑块中心）
+ *   'auto' = 恢复自动吸附（按距离找最近物体/表面，旧行为）
+ *
+ * 切换时先把两端冻结成显式坐标：没被操作的那一端不会因为重新吸附而跳走。
+ */
+export function setLinkEndBinding(which: 'a' | 'b', value: string): void {
+  if (frozenEditBlocked()) return;
+  const e = selectedEntity();
+  if (!e || (e.type !== 'spring' && e.type !== 'rope')) return;
+  withHistory(() => {
+    if (value === 'auto') {
+      delete e.params.aBody;
+      delete e.params.bBody;
+      delete e.params.bx;
+      delete e.params.by;
+      return;
+    }
+    const view = state.linkViews[e.id];
+    const ends = linkEnds(e);
+    const viewBinding = (v: LinkViewData['a'] | undefined, fallback: string) =>
+      v?.kind === 'body' && v.bodyId ? v.bodyId : fallback;
+    const wasExplicit = hasExplicitEnds(e);
+    e.x = view?.a?.x ?? ends.a.x;
+    e.y = view?.a?.y ?? ends.a.y;
+    e.params.bx = view?.b?.x ?? ends.b.x;
+    e.params.by = view?.b?.y ?? ends.b.y;
+    e.params.aBody = wasExplicit ? endBodyId(e, 'a') : viewBinding(view?.a, '');
+    e.params.bBody = wasExplicit ? endBodyId(e, 'b') : viewBinding(view?.b, '');
+    e.params[`${which}Body`] = value;
+    syncLinkGeometry(e);
+  });
+  touch();
+  rebuild();
+}
+
 export function setParamLive(key: string, value: number | string | boolean): void {
+  if (frozenEditBlocked()) return;
   const entity = selectedEntity();
   if (!entity) return;
-  if (entity.params[key] === value) return;
-  entity.params[key] = value;
+  // 拖滑杆与敲数字框走同一个入口：越界值在这里被裁剪，界面不会出现两个互相矛盾的读数
+  const next = typeof value === 'number' ? clampParam(entity.type, key, value) : value;
+  if (entity.params[key] === next) return;
+  entity.params[key] = next;
   rebuild();
   markDirty('edit');
 }
 
 export function setTransformLive(key: 'x' | 'y' | 'rotation', value: number): void {
+  if (frozenEditBlocked()) return;
   const entity = selectedEntity();
   if (!entity || entity[key] === value) return;
   entity[key] = value;
@@ -747,33 +931,24 @@ export function commitEdit(): void {
 }
 
 export function updateWorld(key: 'gravity', value: number): void {
-  if (state.scene.world[key] === value) return;
+  if (frozenEditBlocked()) return;
+  // 空输入框过去会被 Number('') 变成 0、非法内容变成 NaN 直接进物理世界
+  if (!Number.isFinite(value)) return;
+  const next = Math.min(50, Math.max(-50, value));
+  if (state.scene.world[key] === next) return;
   withHistory(() => {
-    state.scene.world[key] = value;
+    state.scene.world[key] = next;
   });
   touch();
   rebuild();
+  state.status = '重力已更新';
 }
 
-export function loadScene(raw: string): void {
-  const parsed = JSON.parse(raw) as Scene;
-  if (!parsed || !Array.isArray(parsed.entities)) throw new Error('场景文件格式不正确');
-  parsed.world = parsed.world ?? { gravity: 9.8, fixedStep: 1 / 240 };
-  undoStack.length = 0;
-  redoStack.length = 0;
-  syncCounts();
-  state.scene = parsed;
-  if (!Array.isArray(parsed.coordinateSystems)) parsed.coordinateSystems = [];
-  state.selectedId = null;
-  state.selectedCoordId = null;
-  state.selectedVertex = null;
-  state.coordTool = false;
-  state.coordDraft = null;
-  touch();
-  rebuild();
-  state.status = '已载入场景';
-  markDirty('edit');
-}
+/**
+ * 曾经的 loadScene(raw) 会把外部 JSON 直接当 scene 用（只检查 entities 是数组），
+ * 绕过 migrateDocument 的全部规范化与版本校验；实际已无调用方，删除以免留下后门。
+ * 场景导入统一走 WorkspaceManager.importFile → Repository.import → migrateDocument。
+ */
 
 export function serializeScene(): string {
   return JSON.stringify(state.scene, null, 2);
@@ -782,9 +957,9 @@ export function serializeScene(): string {
 /* ---------------- 文档 ⇄ 引擎：多标签隔离的核心 ---------------- */
 
 /**
- * 捕获当前活动文档的**全部**运行时状态。
- * 除了场景，还必须包含 t=0 关键场景、引擎步号、历史栈、视口、显示配置，
- * 否则切换标签后坐标系、受力分析配置与「跑到 3 秒」的暂停态都会丢。
+ * 捕获当前活动文档的运行时状态。
+ * 场景、基线、撤销栈、视口与显示配置需要按文档保存；
+ * 运行时刻 / 末帧不会跨打开恢复（打开固定从 t=0 重建），只在这里暂存给当前会话。
  */
 export function captureRuntime(): RuntimeSnapshot {
   return {
@@ -792,12 +967,11 @@ export function captureRuntime(): RuntimeSnapshot {
     baseline: deepClone(baseline),
     simulationScene: simulationScene ? deepClone(simulationScene) : null,
     engineIndex,
-    frame: state.frame ? deepClone(state.frame) : null,
+    // 帧是 markRaw 的只读快照，捕获时直接引用即可，不必再深拷贝整帧
+    frame: state.frame,
     undo: [...undoStack],
     redo: [...redoStack],
-    trail: deepClone(state.trail),
-    linkViews: deepClone(state.linkViews),
-    states: deepClone(state.states),
+    trail: state.trail.map((p) => ({ x: p.x, y: p.y })),
     time: state.time,
     recordedTime: state.recordedTime,
     timelineSpan: state.timelineSpan,
@@ -824,18 +998,39 @@ export function captureRuntime(): RuntimeSnapshot {
 }
 
 /**
+ * 是否正在把文档装载进引擎。
+ * 装载期间会重建引擎，必须拒绝播放 / 重置 / 单步等入口，避免在装载过程中
+ * 改动引擎导致画面与时间轴错乱。
+ */
+let restoring = false;
+
+export function isRestoring(): boolean {
+  return restoring;
+}
+
+/**
  * 把目标文档装载进**同一个**物理引擎（单活动引擎模式）：
  * 1) 卸载当前状态（由 WorkspaceManager 先 capture + 保存）；
- * 2) 从 t=0 关键场景确定性重放到保存时刻，恢复引擎内部接触/约束状态；
- * 3) 一律以暂停态呈现，绝不自动开始运行。
+ * 2) 用文档的设计场景从 t=0 重建，打开即停在开头（编辑态）；
+ * 3) 绝不自动开始运行，按「播放」从头演示。
+ *
+ * 期间 restoring 为真，阻止用户输入改动引擎；调用方必须 await 它。
  */
-export function restoreRuntime(rt: RuntimeSnapshot): void {
-  suppressDirty = true;
+export async function restoreRuntime(rt: RuntimeSnapshot): Promise<void> {
+  restoring = true;
   try {
+    await applyRuntime(rt);
+  } finally {
+    restoring = false;
+    // 恢复结束后统一失效一次：画布、时间轴、面板都读的是刚发布的那一帧
+    bumpRender();
+  }
+}
+
+async function applyRuntime(rt: RuntimeSnapshot): Promise<void> {
+  withSuppressedDirty(() => {
     state.scene = deepClone(rt.scene);
     baseline = deepClone(rt.baseline);
-    const base = rt.simulationScene ? deepClone(rt.simulationScene) : deepClone(state.scene);
-    simulationScene = deepClone(base);
 
     undoStack.length = 0;
     undoStack.push(...rt.undo);
@@ -867,41 +1062,23 @@ export function restoreRuntime(rt: RuntimeSnapshot): void {
     state.trail = deepClone(rt.trail);
     state.running = false;
     state.scrubbing = false;
+  });
 
-    // 确定性重放：和 store 内部 restoreTo 的「向后跳转」走同一条路径
-    engine.replayFrom(base, state.smooth);
-    timeline.clear();
-    timeline.resetAt(0, engine.snapshot(0, 0));
-    const step = fixedStep();
-    const targetIndex = Math.max(0, Math.floor(rt.engineIndex));
-    for (let i = 1; i <= targetIndex; i += 1) {
-      engine.step(step);
-      timeline.append(engine.snapshot(i, i * step));
-    }
-    setRecorded(targetIndex);
-    state.recordedTime = rt.recordedTime || targetIndex * step;
-    state.timelineSpan = Math.max(10, rt.timelineSpan, Math.ceil(state.recordedTime / 5) * 5);
-    // 保存瞬间若正在预览更早的时刻，也一并还原活动帧
-    const previewIndex = Math.min(targetIndex, Math.max(0, Math.round(rt.time / step)));
-    publishFrame(timeline.at(previewIndex) ?? timeline.last());
-    state.status = targetIndex > 0 ? '已暂停 · 已恢复' : '就绪';
-  } finally {
-    suppressDirty = false;
-  }
+  // 打开实验默认停在开头（编辑态）：不重放到保存的末帧，而是用当前设计场景
+  // 从 t=0 重建。这样按「播放」总是从头演示，末帧已跑完的静止画面不会被误
+  // 当成「播放失效」。rebuild 同时把 simulationScene 同步为当前设计场景。
+  rebuild();
+  state.recordedTime = 0;
+  state.timelineSpan = Math.max(10, rt.timelineSpan || 0);
+  state.status = '就绪';
 }
 
-/** 命中测试用当前帧位置，而不是设计场景的初始位置 */
-export function pick(p: Vec2Model): Entity | null {
-  const frame = state.frame;
-  if (!frame) return hitTest(state.scene, p);
-  const probe: Scene = {
-    ...state.scene,
-    entities: state.scene.entities.map((e) => {
-      const b = frame.bodies[e.id];
-      return b ? { ...e, x: b.position.x, y: b.position.y, rotation: (b.rotation * 180) / Math.PI } : e;
-    }),
-  };
-  return hitTest(probe, p);
+/**
+ * 命中测试用当前帧位置，而不是设计场景的初始位置。
+ * 容差以屏幕像素给出，调用方传进当前缩放即可保证「放大缩小都好点」。
+ */
+export function pick(p: Vec2Model, tolerancePx = 9, scale = 50): Entity | null {
+  return hitTestAtFrame(state.scene, state.frame, p, tolerancePx, scale);
 }
 
 // 首屏就建立 t=0 关键快照：不播放也能立刻选中物体查看受力与运动状态。

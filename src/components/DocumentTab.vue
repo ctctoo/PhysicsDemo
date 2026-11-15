@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue';
+import { isTypingTarget } from '../keyboard';
 import type { TabView } from '../workspace/TabManager';
 
 const props = defineProps<{ tab: TabView; active: boolean; index: number; renaming: boolean }>();
@@ -10,6 +11,7 @@ const emit = defineEmits<{
   (e: 'rename', payload: { id: string; title: string }): void;
   (e: 'cancel-rename'): void;
   (e: 'dragstart', index: number): void;
+  (e: 'dragend'): void;
   (e: 'drop', index: number): void;
 }>();
 
@@ -55,23 +57,59 @@ function onDrop(ev: DragEvent): void {
   ev.preventDefault();
   emit('drop', props.index);
 }
+
+/**
+ * 键盘等价操作：标签是 role="tab"，必须能用键盘激活与唤出菜单。
+ * 方向键由 DocumentTabBar 统一处理（roving tabindex），这里只管本标签自己的键。
+ */
+function onTabKey(ev: KeyboardEvent): void {
+  // 重命名输入框就在标签内部：空格 / 回车必须留给输入框
+  if (isTypingTarget(ev.target)) return;
+  if (ev.key === 'Enter' || ev.key === ' ') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    emit('activate', props.tab.id);
+    return;
+  }
+  if ((ev.key === 'F10' && ev.shiftKey) || ev.key === 'ContextMenu') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+    emit('context', { id: props.tab.id, x: rect.left + 24, y: rect.bottom + 2 });
+    return;
+  }
+  if (ev.key === 'Delete') {
+    // 否则会冒泡到全局 Delete 去删画布对象
+    ev.preventDefault();
+    ev.stopPropagation();
+    emit('close', props.tab.id);
+  }
+}
 </script>
 
 <template>
   <div
     :class="['doc-tab', { active, dirty: tab.dirty }]"
+    :data-tab-id="tab.id"
+    role="tab"
+    :aria-selected="active"
+    :tabindex="active ? 0 : -1"
     draggable="true"
-    :title="`${tab.title} · 拖动调整顺序 · 右键更多操作`"
+    :title="`${tab.title} · 拖动调整顺序 · 右键更多操作（Shift+F10）`"
     @click="emit('activate', tab.id)"
     @dblclick.stop="startRename"
+    @keydown="onTabKey"
     @contextmenu.prevent="emit('context', { id: tab.id, x: $event.clientX, y: $event.clientY })"
     @dragstart="onDragStart"
+    @dragend="emit('dragend')"
     @dragover.prevent
     @drop="onDrop"
   >
     <span
       :class="['run-dot', tab.status]"
       :title="tab.status === 'running' ? '运行中' : tab.status === 'paused' ? '已暂停' : '未运行'"
+      :aria-label="tab.status === 'running' ? '运行中' : tab.status === 'paused' ? '已暂停' : '未运行'"
+      role="img"
     ></span>
     <input
       v-if="editing"
@@ -86,7 +124,12 @@ function onDrop(ev: DragEvent): void {
     />
     <span v-else class="tab-title">{{ tab.title }}</span>
     <span v-if="tab.dirty" class="dirty-dot" title="存在未保存修改"></span>
-    <button class="tab-close" title="关闭标签（文件保留）" @click.stop="emit('close', tab.id)">×</button>
+    <button
+      class="tab-close"
+      :aria-label="`关闭标签「${tab.title}」（实验文件保留）`"
+      title="关闭标签（实验文件保留）"
+      @click.stop="emit('close', tab.id)"
+    >×</button>
   </div>
 </template>
 
@@ -154,11 +197,12 @@ function onDrop(ev: DragEvent): void {
   background: var(--accent);
 }
 
+/* 点击区从 18px 提到 22px：小屏上 18px 很难点中，且会把误点落到标签上 */
 .tab-close {
   flex: none;
-  width: 18px;
-  height: 18px;
-  line-height: 16px;
+  width: 22px;
+  height: 22px;
+  line-height: 20px;
   padding: 0;
   border: none;
   border-radius: 4px;

@@ -12,14 +12,15 @@ export interface PhysdemoFile {
   document: ExperimentDocument;
 }
 
-export function serializeDocument(doc: ExperimentDocument): string {
+export function serializeDocument(doc: ExperimentDocument, pretty = true): string {
   const file: PhysdemoFile = {
     format: DOCUMENT_FORMAT,
     schemaVersion: DOCUMENT_SCHEMA_VERSION,
     exportedAt: Date.now(),
     document: doc,
   };
-  return JSON.stringify(file, null, 2);
+  // 导出文件保持可读；IndexedDB 存储用紧凑格式，避免把空格也算进写入队列
+  return JSON.stringify(file, null, pretty ? 2 : undefined);
 }
 
 export function parseDocument(text: string): ExperimentDocument {

@@ -75,6 +75,8 @@ export interface ArcSpec {
   opening: ArcOpening;
   wall: ArcWall;
   samples: number;
+  /** 在「开口朝向」基础上的额外自转角（弧度），让圆弧可以摆到任意姿态 */
+  rotation?: number;
 }
 
 /** 开口方向决定起始极角；sweep 为正表示逆时针扫过 */
@@ -99,7 +101,8 @@ export function arcPoints(cx: number, cy: number, spec: ArcSpec): Vec2Model[] {
   const R = Math.max(0.05, spec.radius);
   const sweep = (Math.min(360, Math.max(5, spec.sweep)) * Math.PI) / 180;
   const n = Math.max(2, Math.floor(spec.samples));
-  const start = arcStartAngle(spec.opening);
+  // 自转角叠在开口朝向上：4 个基准方向的组合 + 任意角度 = 可以摆到任何姿态
+  const start = arcStartAngle(spec.opening) + (spec.rotation ?? 0);
   const out: Vec2Model[] = [];
   for (let i = 0; i <= n; i += 1) {
     const a = start + (sweep * i) / n;
@@ -175,10 +178,15 @@ export const BLUEPRINTS: Blueprint[] = [
     desc: '圆弧轨道/碗形谷/拱桥',
     icon: 'M4 9 A11 11 0 0 0 26 9',
     style: { fill: 'none', stroke: '#5F5E5A' },
-    defaults: { radius: 1.2, sweep: 180, opening: 'up', wall: 'inner', friction: 0 },
+    defaults: { radius: 1.2, sweep: 180, opening: 'up', wall: 'inner', friction: 0, tilt: 0 },
     fields: [
       { key: 'radius', label: '半径', unit: 'm', kind: 'number', min: 0.3, max: 4, step: 0.05, mode: 'junior' },
-      { key: 'sweep', label: '圆心角', unit: '°', kind: 'number', min: 30, max: 360, step: 5, hint: '180＝半圆，360＝整圆（等价于圆环组件）', mode: 'senior' },
+      { key: 'sweep', label: '圆心角', unit: '°', kind: 'number', min: 30, max: 360, step: 5, hint: '180＝半圆，360＝整圆（等价于圆环组件）', mode: 'junior' },
+      {
+        key: 'tilt', label: '自转角', unit: '°', kind: 'number',
+        min: -180, max: 180, step: 1, mode: 'junior',
+        hint: '在开口朝向上继续旋转，任意姿态；正值为逆时针',
+      },
       {
         key: 'opening', label: '开口朝向', kind: 'select', mode: 'junior',
         options: [
@@ -210,6 +218,7 @@ export const BLUEPRINTS: Blueprint[] = [
         opening: (p.opening as ArcOpening) ?? 'up',
         wall: (p.wall as ArcWall) ?? 'inner',
         samples: n(p, 'samples', 48),
+        rotation: (n(p, 'tilt', 0) * Math.PI) / 180,
       }),
     integration: [
       'types.ts: EntityType 增加 arc；Scene 无需改（沿用 entities）',
@@ -287,7 +296,7 @@ export const BLUEPRINTS: Blueprint[] = [
       '配合「轨迹」开关做实验曲线与理论抛物线对照',
     ],
     acceptance: ['采样点严格满足 y = y₀ − a(x−x₀)²', '平抛小球轨迹 y = gx²/(2v₀²) 与 a = g/(2v₀²) 的轨道重合'],
-    stage: 'P1',
+    stage: 'P0',
   },
   {
     type: 'rough',
@@ -337,7 +346,7 @@ export const BLUEPRINTS: Blueprint[] = [
     },
     integration: ['折线并入 static-chain；直角处按 smooth 开关决定是否倒圆角', '需要真实碰撞损失时关闭平滑'],
     acceptance: ['台阶总数 s，总升高 s·rise，总水平 s·run', '关闭平滑时每级碰撞按物体自身 e 损失能量'],
-    stage: 'P1',
+    stage: 'P0',
   },
   {
     type: 'wedge',
@@ -395,50 +404,115 @@ export const BLUEPRINTS: Blueprint[] = [
   {
     type: 'bumper',
     label: '弹性缓冲垫',
-    desc: '可调恢复系数的挡板',
+    desc: '自带恢复系数的挡板',
     icon: 'M6 6 V24 M10 8 q6 7 0 14 M16 8 q6 7 0 14',
     style: { fill: '#E8F1E6', stroke: '#1D9E75' },
-    defaults: { height: 1.2, restitution: 0.8, friction: 0 },
+    defaults: { height: 1.4, thickness: 0.24, restitution: 0.8, friction: 0.2 },
     fields: [
       { key: 'height', label: '高度', unit: 'm', kind: 'number', min: 0.2, max: 6, step: 0.1, mode: 'junior' },
-      { key: 'restitution', label: '恢复系数', unit: 'e', kind: 'number', min: 0, max: 1, step: 0.01, mode: 'junior', hint: '撞固定面时归属规则：e 取物体自身值；此处作为例外由缓冲垫覆盖' },
-      ...SURFACE_FIELDS,
+      { key: 'thickness', label: '厚度', unit: 'm', kind: 'number', min: 0.05, max: 1, step: 0.01, mode: 'junior' },
+      {
+        key: 'restitution', label: '恢复系数', unit: 'e', kind: 'number',
+        min: 0, max: 1, step: 0.01, mode: 'junior',
+        hint: '缓冲垫自己的回弹规定：撞它的物体按这个 e 反弹（h′ = e²h），不取物体自身的 e',
+      },
+      { key: 'friction', label: '表面摩擦', unit: 'μ', kind: 'number', min: 0, max: 1, step: 0.01, mode: 'junior' },
     ],
     strategy: 'static-box',
-    geometry: (p, x, y) => [{ x, y }, { x, y: y + n(p, 'height', 1.2) }],
+    geometry: (p, x, y) => {
+      const h = n(p, 'height', 1.4);
+      const t = n(p, 'thickness', 0.24);
+      return [
+        { x: x - t / 2, y: y - h / 2 },
+        { x: x + t / 2, y: y - h / 2 },
+        { x: x + t / 2, y: y + h / 2 },
+        { x: x - t / 2, y: y + h / 2 },
+      ];
+    },
     integration: [
-      'physics.ts: 静态 Box；pre-solve 里对该 fixture 用 bumper 的 e 覆盖 effectiveRestitution',
-      'collision.ts: CollideTag 增加 eOverride 字段（不改变既有归属规则）',
+      'physics.ts: 静态 Box，fixture 的 CollideTag 带 eOverride',
+      'collision.ts: effectiveRestitution 优先使用面的 eOverride',
     ],
-    acceptance: ['反弹高度 h′ = e²h', '反弹速率 v′ = e·v'],
-    stage: 'P1',
+    acceptance: ['从 h 静止落下反弹到 h′ = e²h（误差 <3%）', '同一物体撞普通挡板仍用物体自身的 e'],
+    stage: 'P0',
   },
   {
     type: 'pendulum',
     label: '单摆',
-    desc: '小角周期/张力分析',
+    desc: '摆长/周期/张力',
     icon: 'M15 4 V18 M15 18 a4 4 0 1 0 0.01 0',
     style: { fill: 'none', stroke: '#8A877E' },
-    defaults: { length: 2, angle0: 30 },
+    defaults: { length: 1.2, angle0: 30, radius: 0.12, mass: 0.5 },
     fields: [
       { key: 'length', label: '摆长', unit: 'm', kind: 'number', min: 0.3, max: 8, step: 0.05, mode: 'junior' },
-      { key: 'angle0', label: '初始摆角', unit: '°', kind: 'number', min: 0, max: 90, step: 1, mode: 'junior' },
+      { key: 'angle0', label: '初始摆角', unit: '°', kind: 'number', min: 0, max: 85, step: 1, mode: 'junior' },
+      { key: 'radius', label: '摆球半径', unit: 'm', kind: 'number', min: 0.03, max: 0.4, step: 0.01, mode: 'junior' },
+      { key: 'mass', label: '摆球质量', unit: 'kg', kind: 'number', min: 0.05, max: 10, step: 0.05, mode: 'junior' },
     ],
-    strategy: 'analytic-bead',
+    strategy: 'constraint',
     geometry: (p, x, y) => {
-      const L = n(p, 'length', 2);
+      const L = n(p, 'length', 1.2);
       const a = (n(p, 'angle0', 30) * Math.PI) / 180 - Math.PI / 2;
       return [{ x, y }, { x: x + L * Math.cos(a), y: y + L * Math.sin(a) }];
     },
     integration: [
-      'physics.ts: 完全复用 Bead 的速度 Verlet 积分（切向加速度 = −(g/L)·cosθ）',
-      '张力 T = m(Lω² + g·sinθ)；T<0 时绳松弛，交回刚体引擎',
-      '与现有「绳」组件共用约束，避免两套实现',
+      'physics.ts: 静态悬点 + 动态摆球 + 刚化摆线（DistanceJoint），张力由关节求解器给出',
+      '摆球登记为被连接刚体，圆环解析约束不会接管它',
     ],
-    acceptance: ['小角周期 T = 2π√(L/g)', '大摆角周期大于小角近似（数值积分自然满足）', '最低点张力最大'],
-    stage: 'P1',
+    acceptance: ['小角周期 T = 2π√(L/g)', '最低点张力最大，最高点最小', '摆线不做功，机械能守恒'],
+    stage: 'P0',
+  },
+  {
+    type: 'efield',
+    label: '电磁场',
+    desc: '匀强电场/磁场区域',
+    icon: 'M4 6 H26 M4 15 H26 M4 24 H26 M9 6 V24 M15 6 V24 M21 6 V24',
+    style: { fill: 'rgba(8,145,178,0.07)', stroke: '#0891B2' },
+    defaults: { width: 6, height: 4, E: 20, edir: 90, B: 0 },
+    fields: [
+      { key: 'width', label: '场区宽', unit: 'm', kind: 'number', min: 1, max: 20, step: 0.5, mode: 'junior' },
+      { key: 'height', label: '场区高', unit: 'm', kind: 'number', min: 1, max: 20, step: 0.5, mode: 'junior' },
+      {
+        key: 'E', label: '电场强度 E', unit: 'N/C', kind: 'number',
+        min: 0, max: 200, step: 5, mode: 'junior',
+        hint: '带电体受电场力 F = qE；场区里的物体会按电荷量被推动。与其他场区重叠时 E 矢量叠加',
+      },
+      { key: 'edir', label: '电场方向', unit: '°', kind: 'number', min: 0, max: 360, step: 15, mode: 'junior', hint: '0° 指向 +x（向右），90° 指向上' },
+      {
+        key: 'B', label: '磁感应强度 B', unit: 'T', kind: 'number',
+        min: -2, max: 2, step: 0.05, mode: 'senior',
+        hint: '正值垂直纸面向外 ⊙，负值向里 ⊗；洛伦兹力 F = qvB，做匀速圆周运动 r = mv/(qB)。与其他场区重叠时 B 直接相加',
+      },
+    ],
+    strategy: 'none',
+    geometry: (p, x, y) => {
+      const w = n(p, 'width', 6) / 2;
+      const h = n(p, 'height', 4) / 2;
+      return [
+        { x: x - w, y: y - h },
+        { x: x + w, y: y - h },
+        { x: x + w, y: y + h },
+        { x: x - w, y: y + h },
+      ];
+    },
+    integration: [
+      'physics.ts: 每步对场区内的带电体施加 qE，磁场按精确速度旋转施加（不做功）',
+      '受力分析里登记为独立的「电场力 / 洛伦兹力」条目',
+    ],
+    acceptance: ['匀强电场中 a = qE/m（与重力同型）', '磁場中 r = mv/(qB)、T = 2πm/(qB) 且速率不变', 'q = 0 的物体完全不受场影响'],
+    stage: 'P0',
   },
 ];
+
+/**
+ * 参与「统一轨道面」的蓝图类型：几何点列会被 paths.ts 收集、切分、焊接、倒圆角，
+ * 也参与吸附与命中。其余蓝图（缓冲垫/单摆/电磁场）各有独立物理与渲染。
+ */
+export const SURFACE_BLUEPRINT_TYPES = ['arc', 'valley', 'rough', 'parabola', 'stairs'] as const;
+const SURFACE_SET: ReadonlySet<string> = new Set(SURFACE_BLUEPRINT_TYPES);
+export function isSurfaceBlueprint(type: string): boolean {
+  return SURFACE_SET.has(type);
+}
 
 export const BLUEPRINT_BY_TYPE: Record<string, Blueprint> = Object.fromEntries(
   BLUEPRINTS.map((b) => [b.type, b])

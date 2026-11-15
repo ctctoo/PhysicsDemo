@@ -1,6 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { patchCoordinateSystem, removeCoordinateSystem, selectCoord, selectedCoordinateSystem, state } from '../store';
+import {
+  beginEdit,
+  commitEdit,
+  patchCoordinateSystem,
+  removeCoordinateSystem,
+  selectCoord,
+  selectedCoordinateSystem,
+  state,
+} from '../store';
 import { degrees, localToWorld, radians, worldToLocal, type LengthUnit } from '../coordinates';
 import type { CoordinateSystemType } from '../coordinates';
 
@@ -18,29 +26,61 @@ const worldOfTest = computed(() => (cs.value ? localToWorld(safePoint(testLocal.
 const roundTrip = computed(() => (cs.value ? worldToLocal(worldOfTest.value, cs.value) : { x: 0, y: 0 }));
 
 const val = (ev: Event): string => (ev.target as HTMLInputElement).value;
-const num = (v: string): number => {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
-};
 const checked = (ev: Event): boolean => (ev.target as HTMLInputElement).checked;
+
+/**
+ * 数值输入的中间态草稿。
+ * 这里过去用 `num()` 把非法输入一律当 0：清空输入框再输入 "1.2" 的瞬间，
+ * 坐标系原点会被写到 (0,0)，画布跟着闪一下。现在非法内容不写模型，
+ * 失焦后由草稿清理把输入框回填成真实值。
+ */
+const draft = ref<Record<string, string>>({});
+
+function textOf(key: string, model: string): string {
+  return draft.value[key] ?? model;
+}
+
+function beginNum(key: string, model: string): void {
+  draft.value = { ...draft.value, [key]: model };
+  beginEdit();
+}
+
+function parseNum(raw: string): number | null {
+  if (raw.trim() === '' || raw.endsWith('.')) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function liveNum(key: string, ev: Event, apply: (n: number) => void): void {
+  const raw = val(ev);
+  draft.value = { ...draft.value, [key]: raw };
+  const n = parseNum(raw);
+  if (n === null) return;
+  apply(n);
+}
+
+function endNum(key: string): void {
+  if (!(key in draft.value)) return;
+  const next = { ...draft.value };
+  delete next[key];
+  draft.value = next;
+  commitEdit();
+}
 
 function setName(ev: Event) {
   patchCoordinateSystem({ name: val(ev) });
 }
-function setOrigin(axis: 'x' | 'y', ev: Event) {
-  const c = cs.value;
-  if (!c) return;
-  patchCoordinateSystem({ origin: { x: axis === 'x' ? num(val(ev)) : c.origin.x, y: axis === 'y' ? num(val(ev)) : c.origin.y } });
-}
-function setRotation(ev: Event) {
-  patchCoordinateSystem({ rotation: radians(num(val(ev))) });
-}
-function setAxisLength(ev: Event) {
-  patchCoordinateSystem({ display: { axisLength: Math.max(0.2, Math.min(12, num(val(ev)))) } });
-}
-function setTick(ev: Event) {
-  patchCoordinateSystem({ scale: { tickInterval: Math.max(0.01, num(val(ev))) } });
-}
+const applyOriginX = (n: number) => {
+  if (cs.value) patchCoordinateSystem({ origin: { x: n, y: cs.value.origin.y } }, false);
+};
+const applyOriginY = (n: number) => {
+  if (cs.value) patchCoordinateSystem({ origin: { x: cs.value.origin.x, y: n } }, false);
+};
+const applyRotation = (n: number) => patchCoordinateSystem({ rotation: radians(n) }, false);
+const applyAxisLength = (n: number) =>
+  patchCoordinateSystem({ display: { axisLength: Math.max(0.2, Math.min(12, n)) } }, false);
+const applyTick = (n: number) => patchCoordinateSystem({ scale: { tickInterval: Math.max(0.01, n) } }, false);
+
 function setUnit(ev: Event) {
   patchCoordinateSystem({ scale: { unit: val(ev) as LengthUnit } });
 }
@@ -61,7 +101,7 @@ const fmt = (v: number) => v.toFixed(3);
     <div class="panel-title">坐标系属性</div>
     <div class="row">
       <label>当前坐标系</label>
-      <select :value="cs.id" @change="switchCoord">
+      <select :value="cs.id" aria-label="当前坐标系" @change="switchCoord">
         <option v-for="c in state.scene.coordinateSystems ?? []" :key="c.id" :value="c.id">
           {{ c.name }} · {{ degrees(c.rotation).toFixed(0) }}°
         </option>
@@ -71,11 +111,11 @@ const fmt = (v: number) => v.toFixed(3);
     <div class="group">基本信息</div>
     <div class="row">
       <label>名称</label>
-      <input :value="cs.name" @change="setName" />
+      <input :value="cs.name" aria-label="坐标系名称" @change="setName" />
     </div>
     <div class="row">
       <label>类型</label>
-      <select :value="cs.type" @change="setType">
+      <select :value="cs.type" aria-label="坐标系类型" @change="setType">
         <option value="global">全局直角坐标系</option>
         <option value="rotated">自定义旋转坐标系</option>
         <option value="attached">随物体运动（预留，暂不生效）</option>
@@ -84,19 +124,59 @@ const fmt = (v: number) => v.toFixed(3);
 
     <div class="group">原点位置（世界坐标，m）</div>
     <div class="row two">
-      <div><label>X</label><input type="number" step="0.1" :value="fmt(cs.origin.x)" @change="setOrigin('x', $event)" /></div>
-      <div><label>Y</label><input type="number" step="0.1" :value="fmt(cs.origin.y)" @change="setOrigin('y', $event)" /></div>
+      <div>
+        <label>X</label>
+        <input
+          type="number"
+          step="0.1"
+          aria-label="原点 X"
+          :value="textOf('originX', fmt(cs.origin.x))"
+          @focus="beginNum('originX', fmt(cs.origin.x))"
+          @input="liveNum('originX', $event, applyOriginX)"
+          @blur="endNum('originX')"
+        />
+      </div>
+      <div>
+        <label>Y</label>
+        <input
+          type="number"
+          step="0.1"
+          aria-label="原点 Y"
+          :value="textOf('originY', fmt(cs.origin.y))"
+          @focus="beginNum('originY', fmt(cs.origin.y))"
+          @input="liveNum('originY', $event, applyOriginY)"
+          @blur="endNum('originY')"
+        />
+      </div>
     </div>
 
     <div class="group">坐标轴方向</div>
     <div class="row">
       <label>旋转角 θ</label>
-      <input type="number" step="1" :value="degrees(cs.rotation).toFixed(1)" @change="setRotation" />
+      <input
+        type="number"
+        step="1"
+        aria-label="旋转角"
+        :value="textOf('rotation', degrees(cs.rotation).toFixed(1))"
+        @focus="beginNum('rotation', degrees(cs.rotation).toFixed(1))"
+        @input="liveNum('rotation', $event, applyRotation)"
+        @blur="endNum('rotation')"
+      />
     </div>
     <div class="note">当前 {{ degrees(cs.rotation).toFixed(1) }}°；X 轴蓝、Y 轴绿（逆时针 90°）。拖动旋转手柄可直接改，Shift 吸附 15°。</div>
     <div class="row">
       <label>轴显示长度</label>
-      <input type="number" step="0.5" min="0.2" max="12" :value="cs.display.axisLength" @change="setAxisLength" />
+      <input
+        type="number"
+        step="0.5"
+        min="0.2"
+        max="12"
+        aria-label="轴显示长度"
+        :value="textOf('axisLength', String(cs.display.axisLength))"
+        @focus="beginNum('axisLength', String(cs.display.axisLength))"
+        @input="liveNum('axisLength', $event, applyAxisLength)"
+        @blur="endNum('axisLength')"
+      />
     </div>
 
     <div class="group">坐标显示</div>
@@ -110,7 +190,7 @@ const fmt = (v: number) => v.toFixed(3);
     <div class="group">单位与比例</div>
     <div class="row">
       <label>长度单位</label>
-      <select :value="cs.scale.unit" @change="setUnit">
+      <select :value="cs.scale.unit" aria-label="长度单位" @change="setUnit">
         <option value="m">m</option>
         <option value="cm">cm</option>
         <option value="mm">mm</option>
@@ -118,7 +198,16 @@ const fmt = (v: number) => v.toFixed(3);
     </div>
     <div class="row">
       <label>每格代表</label>
-      <input type="number" step="0.1" min="0.01" :value="cs.scale.tickInterval" @change="setTick" />
+      <input
+        type="number"
+        step="0.1"
+        min="0.01"
+        aria-label="每格代表的世界单位"
+        :value="textOf('tick', String(cs.scale.tickInterval))"
+        @focus="beginNum('tick', String(cs.scale.tickInterval))"
+        @input="liveNum('tick', $event, applyTick)"
+        @blur="endNum('tick')"
+      />
     </div>
     <div class="note">每格按世界单位（米）存储，长度单位只影响标签文字；轴的显示长度是视觉属性，与坐标数值无关。</div>
 

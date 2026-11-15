@@ -48,6 +48,11 @@ export class SnapshotTimeline {
     return this.frames.length;
   }
 
+  /** 只读访问已录制帧序列（曲线图等分析层用）；外部不得修改 */
+  get all(): readonly PhysicsSnapshot[] {
+    return this.frames;
+  }
+
   at(index: number): PhysicsSnapshot | null {
     const i = index - this.base;
     return i >= 0 && i < this.frames.length ? this.frames[i] : null;

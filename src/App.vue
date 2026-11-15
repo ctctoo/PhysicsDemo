@@ -6,6 +6,9 @@ import Palette from './components/Palette.vue';
 import StageCanvas from './components/StageCanvas.vue';
 import Inspector from './components/Inspector.vue';
 import TimelineBar from './components/TimelineBar.vue';
+import HelpOverlay from './components/HelpOverlay.vue';
+import { isHandled, isInteractiveTarget, isTypingTarget } from './keyboard';
+import { startLoop } from './loop';
 import { workspace } from './workspace/WorkspaceManager';
 import {
   cancelCoordDraft,
@@ -28,62 +31,92 @@ import {
   undo,
 } from './store';
 
-let raf = 0;
+let stopLoop: (() => void) | null = null;
 let last = 0;
 const toast = ref('');
+const toastSeq = ref(0);
+const helpOpen = ref(false);
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const view = workspace.view;
 
 function frame(now: number) {
   if (!last) last = now;
-  const dt = Math.min(0.05, (now - last) / 1000);
+  // 上限 1s 而非一帧：预览页隐藏时 RAF 停摆、定时器被节流到 ~1Hz，
+  // 若仍按 0.05s 钳制，仿真会比墙钟慢约 20 倍（看起来像「物体不动」）。
+  // 这里按真实间隔补步，tick 内部用动态步数上限兜住，保持实时节奏。
+  const dt = Math.min(1, (now - last) / 1000);
   last = now;
   tick(dt);
-  raf = requestAnimationFrame(frame);
 }
 
+/**
+ * 快捷键的唯一入口。顺序即优先级：
+ *   1) 已被更具体的组件处理（时间轴自身的方向键）→ 直接退出；
+ *   2) 文档级命令（Ctrl+S）在任何焦点下都生效；
+ *   3) 文本编辑上下文 → 其余快捷键一律让位，浏览器原生撤销/输入优先级最高；
+ *   4) 带修饰键的编辑命令（撤销/复制/粘贴）；
+ *   5) 单键命令，其中空格与方向键遇到按钮/滑杆等原生可交互元素时不再抢占。
+ */
 function onKey(ev: KeyboardEvent) {
-  const tag = (ev.target as HTMLElement | null)?.tagName ?? '';
-  const typing = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
-
+  if (isHandled(ev)) return;
   const mod = ev.ctrlKey || ev.metaKey;
-  if (mod && ev.key.toLowerCase() === 's') {
+  const key = ev.key.toLowerCase();
+
+  if (mod && key === 's') {
     ev.preventDefault();
     if (ev.shiftKey) void workspace.saveAll();
     else void workspace.saveCurrent();
     return;
   }
-  if (mod && ev.key.toLowerCase() === 'z') {
+
+  // 输入框里的 Ctrl+Z / Ctrl+Y 属于文本编辑，必须留给浏览器
+  if (isTypingTarget(ev.target)) return;
+
+  // 帮助浮层打开时只响应关闭键，其余快捷键不穿透到画布
+  if (helpOpen.value) {
+    if (ev.key === 'Escape' || ev.key === '?') {
+      ev.preventDefault();
+      helpOpen.value = false;
+    }
+    return;
+  }
+  if (ev.key === '?') {
+    ev.preventDefault();
+    helpOpen.value = true;
+    return;
+  }
+
+  if (mod && key === 'z') {
     ev.preventDefault();
     if (ev.shiftKey) redo();
     else undo();
     return;
   }
-  if (mod && ev.key.toLowerCase() === 'y') {
+  if (mod && key === 'y') {
     ev.preventDefault();
     redo();
     return;
   }
-  if (typing) return;
-
-  if (mod && ev.key.toLowerCase() === 'c') {
+  if (mod && key === 'c') {
     ev.preventDefault();
     copySelected();
     return;
   }
-  if (mod && ev.key.toLowerCase() === 'v') {
+  if (mod && key === 'v') {
     ev.preventDefault();
     pasteClipboard();
     return;
   }
 
   if (ev.code === 'Space') {
+    // 焦点在按钮/滑杆上时，空格是它们的原生激活键，不能拿来播放
+    if (isInteractiveTarget(ev.target)) return;
     ev.preventDefault();
     if (state.running) pause();
     else play();
     return;
   }
-  if (ev.key === 'f' || ev.key === 'F') {
+  if (key === 'f') {
     ev.preventDefault();
     toggleAnalysis();
     return;
@@ -99,6 +132,7 @@ function onKey(ev: KeyboardEvent) {
     return;
   }
   if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    if (isInteractiveTarget(ev.target)) return;
     ev.preventDefault();
     if (!deleteSelectedVertex()) removeSelected();
     return;
@@ -111,6 +145,8 @@ function onKey(ev: KeyboardEvent) {
     return;
   }
   if (ev.key.startsWith('Arrow')) {
+    // 滑杆 / 下拉框 / 输入框用方向键做原生操作
+    if (isInteractiveTarget(ev.target)) return;
     ev.preventDefault();
     const step = ev.shiftKey ? 0.5 : 0.1;
     const dx = ev.key === 'ArrowLeft' ? -step : ev.key === 'ArrowRight' ? step : 0;
@@ -118,23 +154,73 @@ function onKey(ev: KeyboardEvent) {
     nudgeSelected(dx, dy);
     return;
   }
-  if (ev.key === 'r' || ev.key === 'R') reset();
+  // 重置走 withHistory，误按 R 也能 Ctrl+Z 回来
+  if (key === 'r') reset();
 }
 
 function onVisibility() {
   if (document.visibilityState === 'hidden') void workspace.flushAll();
 }
 
-function onBeforeUnload() {
+function onBeforeUnload(ev: BeforeUnloadEvent) {
   // 会话信息是同步的；完整文档写入是 best-effort（浏览器卸载不等待 Promise）
   workspace.persistSession();
   void workspace.flushAll();
+  /**
+   * 有未落盘的修改时必须让浏览器弹出「离开此页面？」。
+   * 自定义文案浏览器已忽略，但 preventDefault + returnValue 是触发提示的唯一途径。
+   */
+  if (workspace.hasUnsaved()) {
+    ev.preventDefault();
+    ev.returnValue = '';
+  }
 }
 
 function onPageHide() {
   workspace.persistSession();
-  void workspace.flushAll();
-  workspace.recovery.markCleanExit();
+  if (!workspace.hasUnsaved()) {
+    workspace.recovery.markCleanExit();
+    return;
+  }
+  /**
+   * 有未保存修改时先把写入排空，**成功之后**再清「异常退出」标记。
+   * 直接清标记会在写盘被浏览器打断时丢掉崩溃恢复；而只在「本来就没有脏数据」时清，
+   * 又会让「正常关闭且保存成功」也误报一次上次异常退出。
+   */
+  void workspace
+    .flushAll()
+    .then(() => {
+      if (!workspace.hasUnsaved()) workspace.recovery.markCleanExit();
+    })
+    .catch(() => {
+      /* 写盘失败：保留「异常退出」标记，下次启动仍可尝试崩溃恢复 */
+    });
+}
+
+/**
+ * 桌面壳（electron/main.cjs）在用户选择「保存并退出」后会调用这个钩子。
+ * 浏览器里没有该全局，因此只在被注入时生效。
+ *
+ * flushAll 自带并发守卫（正在写时直接返回），所以用轮询等它真正落地，
+ * 避免「保存并退出」时把还没写完的改动丢掉。
+ */
+async function desktopFlushBeforeQuit(): Promise<void> {
+  workspace.persistSession();
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline) {
+    await workspace.flushAll();
+    if (!workspace.hasUnsaved()) return;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  }
+}
+
+function installDesktopHooks() {
+  (window as unknown as { __physicsdemoFlush?: () => Promise<void> }).__physicsdemoFlush =
+    desktopFlushBeforeQuit;
+}
+
+function removeDesktopHooks() {
+  delete (window as unknown as { __physicsdemoFlush?: () => Promise<void> }).__physicsdemoFlush;
 }
 
 watch(
@@ -142,6 +228,8 @@ watch(
   (text) => {
     if (!text) return;
     toast.value = text;
+    // 连续两次相同文案也要重新出现，靠序号强制替换节点
+    toastSeq.value += 1;
     if (toastTimer !== null) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       toast.value = '';
@@ -151,27 +239,29 @@ watch(
 );
 
 onMounted(() => {
-  raf = requestAnimationFrame(frame);
+  stopLoop = startLoop(frame);
   window.addEventListener('keydown', onKey);
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('pagehide', onPageHide);
+  installDesktopHooks();
   void workspace.init();
 });
 
 onBeforeUnmount(() => {
-  cancelAnimationFrame(raf);
+  stopLoop?.();
   window.removeEventListener('keydown', onKey);
   document.removeEventListener('visibilitychange', onVisibility);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('pagehide', onPageHide);
+  removeDesktopHooks();
   if (toastTimer !== null) clearTimeout(toastTimer);
 });
 </script>
 
 <template>
   <div class="app">
-    <TopBar />
+    <TopBar @help="helpOpen = true" />
     <DocumentTabBar />
     <div v-if="view.recoveryTitle" class="recovery">
       <span>检测到上次未正常退出，可从最近一次有效检查点恢复「{{ view.recoveryTitle }}」。</span>
@@ -184,7 +274,8 @@ onBeforeUnmount(() => {
       <Inspector />
     </div>
     <TimelineBar />
-    <div v-if="toast" class="toast">{{ toast }}</div>
+    <div v-if="toast" :key="toastSeq" class="toast" role="status" aria-live="polite">{{ toast }}</div>
+    <HelpOverlay v-if="helpOpen" @close="helpOpen = false" />
   </div>
 </template>
 

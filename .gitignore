@@ -2,8 +2,21 @@
 node_modules/
 dist/
 .audit/
+release/
+release-stale/
+release-win/
+win-dist/
+out/
+out2/
+.electron-dist/
+electron-smoke.json
 *.tsbuildinfo
+
+# 打包资源只保留图标，其余中间产物不入库
+build/*
+!build/icon.png
 
 # 编辑器 / 系统
 .DS_Store
 *.local
+.codebuddy/

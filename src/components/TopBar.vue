@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   pause,
   play,
@@ -17,9 +17,11 @@ import {
 } from '../store';
 import { workspace } from '../workspace/WorkspaceManager';
 
+const emit = defineEmits<{ (e: 'help'): void }>();
 const fileInput = ref<HTMLInputElement | null>(null);
 const saveAsOpen = ref(false);
 const saveAsTitle = ref('');
+const saveAsInput = ref<HTMLInputElement | null>(null);
 const view = workspace.view;
 
 const activeTitle = computed(() => workspace.activeTab()?.title ?? '未命名实验');
@@ -54,6 +56,12 @@ function openSaveAs() {
   saveAsTitle.value = `${activeTitle.value} 另存`;
   saveAsOpen.value = true;
 }
+
+/** 展开输入框后直接把焦点放进去：否则用户要多点一次才能输入 */
+watch(saveAsOpen, (open) => {
+  if (!open) return;
+  void nextTick(() => saveAsInput.value?.select());
+});
 
 function confirmSaveAs() {
   saveAsOpen.value = false;
@@ -105,14 +113,24 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
     </div>
 
     <div class="controls">
-      <button class="btn primary" @click="togglePlay">{{ state.running ? '暂停' : '播放' }}</button>
-      <button class="btn" title="前进一个物理步长 (.)" @click="stepOnce">单步</button>
+      <button
+        class="btn primary"
+        :aria-label="state.running ? '暂停实验' : '播放实验'"
+        @click="togglePlay"
+      >{{ state.running ? '暂停' : '播放' }}</button>
+      <button
+        class="btn"
+        :disabled="state.running"
+        :title="state.running ? '运行中无法单步，请先暂停 (Space)' : '前进一个物理步长 (.)'"
+        @click="stepOnce"
+      >单步</button>
       <button
         :class="['btn', { on: state.fbd.enabled }]"
+        :aria-pressed="state.fbd.enabled"
         title="冻结实验并进入受力分析 (F)；运行中点击物体也会自动暂停"
         @click="toggleAnalysis"
       >受力</button>
-      <button class="btn" @click="reset">重置</button>
+      <button class="btn" title="回到编辑态 (R)；误按可用 Ctrl+Z 撤销" @click="reset">重置</button>
       <select
         :value="state.speed"
         class="speed"
@@ -131,71 +149,83 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
 
     <div class="right">
       <div class="seg">
-        <button :class="['seg-btn', { on: state.mode === 'junior' }]" @click="setDisplayFlag('mode', 'junior')">初中</button>
-        <button :class="['seg-btn', { on: state.mode === 'senior' }]" @click="setDisplayFlag('mode', 'senior')">高中</button>
+        <button :class="['seg-btn', { on: state.mode === 'junior' }]" :aria-pressed="state.mode === 'junior'" @click="setDisplayFlag('mode', 'junior')">初中</button>
+        <button :class="['seg-btn', { on: state.mode === 'senior' }]" :aria-pressed="state.mode === 'senior'" @click="setDisplayFlag('mode', 'senior')">高中</button>
       </div>
       <button
         :class="['btn', { on: state.coordTool }]"
+        :aria-pressed="state.coordTool"
         title="在画布中单击定原点、拖动定 X 轴方向；Esc 取消"
         @click="setCoordTool(!state.coordTool)"
       >坐标系</button>
-      <button :class="['btn', { on: state.showGrid }]" @click="setDisplayFlag('showGrid', !state.showGrid)">网格</button>
-      <button :class="['btn', { on: state.showVectors }]" @click="setDisplayFlag('showVectors', !state.showVectors)">矢量</button>
-      <button :class="['btn', { on: state.showTrail }]" @click="setDisplayFlag('showTrail', !state.showTrail)">轨迹</button>
-      <button :class="['btn', { on: state.showImpacts }]" @click="setDisplayFlag('showImpacts', !state.showImpacts)" title="碰撞时的扩散圆环、放射线与碰撞前后速度读数">碰撞特效</button>
+      <button :class="['btn', { on: state.showGrid }]" :aria-pressed="state.showGrid" @click="setDisplayFlag('showGrid', !state.showGrid)">网格</button>
+      <button :class="['btn', { on: state.showVectors }]" :aria-pressed="state.showVectors" @click="setDisplayFlag('showVectors', !state.showVectors)">矢量</button>
+      <button :class="['btn', { on: state.showTrail }]" :aria-pressed="state.showTrail" @click="setDisplayFlag('showTrail', !state.showTrail)">轨迹</button>
+      <button :class="['btn', { on: state.showImpacts }]" :aria-pressed="state.showImpacts" @click="setDisplayFlag('showImpacts', !state.showImpacts)" title="碰撞时的扩散圆环、放射线与碰撞前后速度读数">碰撞特效</button>
       <span class="sep"></span>
       <button
         :class="['btn', { on: state.snap }]"
+        :aria-pressed="state.snap"
         title="拖动轨道端点时自动对齐到相邻轨道端点"
         @click="setSnap(!state.snap)"
       >吸附</button>
       <button
         :class="['btn', { on: state.smooth }]"
+        :aria-pressed="state.smooth"
         title="拼接处用圆弧过渡，小球经过不弹跳"
         @click="setSmooth(!state.smooth)"
       >平滑</button>
       <button class="btn" title="保存当前实验 (Ctrl+S)" @click="workspace.saveCurrent()">保存</button>
       <div class="file-wrap">
-        <button class="btn" title="文件操作" @click.stop="view.fileMenuOpen = !view.fileMenuOpen">文件 ▾</button>
-        <div v-if="view.fileMenuOpen" class="file-menu" @click.stop>
-          <button class="mi" @click="workspace.saveAll()">全部保存</button>
-          <button class="mi" @click="openSaveAs">另存为…</button>
+        <button
+          class="btn"
+          title="文件操作"
+          aria-haspopup="menu"
+          :aria-expanded="view.fileMenuOpen"
+          @click.stop="view.fileMenuOpen = !view.fileMenuOpen"
+        >文件 ▾</button>
+        <div v-if="view.fileMenuOpen" class="file-menu" role="menu" @click.stop @keydown.esc.stop.prevent="closeMenu">
+          <button class="mi" role="menuitem" @click="workspace.saveAll()">全部保存</button>
+          <button class="mi" role="menuitem" @click="openSaveAs">另存为…</button>
           <div v-if="saveAsOpen" class="save-as">
-            <input v-model="saveAsTitle" spellcheck="false" @keyup.enter="confirmSaveAs" />
+            <input ref="saveAsInput" v-model="saveAsTitle" spellcheck="false" aria-label="另存为的实验名称" @keyup.enter="confirmSaveAs" />
             <button class="btn" @click="confirmSaveAs">确定</button>
           </div>
-          <button class="mi" @click="openFilePicker">导入（新标签打开）</button>
-          <button class="mi" @click="workspace.exportCurrent()">导出 .physdemo</button>
-          <button class="mi" @click="exportLegacyScene">导出旧版场景 JSON</button>
+          <button class="mi" role="menuitem" @click="openFilePicker">导入（新标签打开）</button>
+          <button class="mi" role="menuitem" @click="workspace.exportCurrent()">导出 .physdemo</button>
+          <button class="mi" role="menuitem" @click="exportLegacyScene">导出旧版场景 JSON</button>
           <div class="menu-sep"></div>
-          <button class="mi" @click="workspace.setAutoSave(!view.autoSaveEnabled)">
+          <button class="mi" role="menuitem" :aria-pressed="view.autoSaveEnabled" @click="workspace.setAutoSave(!view.autoSaveEnabled)">
             {{ view.autoSaveEnabled ? '暂停自动保存' : '开启自动保存' }}
           </button>
           <div class="menu-sep"></div>
-          <div class="menu-label">最近打开的实验</div>
+          <div class="menu-label" role="presentation">最近打开的实验</div>
           <div v-if="!view.recent.length" class="menu-empty">暂无记录</div>
           <div v-for="m in view.recent.slice(0, 6)" :key="m.id" class="recent-row">
-            <button class="recent-name" :title="`${m.title} · ${m.entityCount} 个对象`" @click="openRecent(m.id)">
+            <button class="recent-name" role="menuitem" :title="`${m.title} · ${m.entityCount} 个对象`" @click="openRecent(m.id)">
               {{ m.title }}
             </button>
-            <button class="recent-del" title="删除实验文件（打开的标签会阻止删除）" @click="removeRecent(m.id)">×</button>
+            <button class="recent-del" :aria-label="`删除实验文件「${m.title}」`" title="删除实验文件，不可恢复（仍被标签占用时会拒绝删除）" @click="removeRecent(m.id)">×</button>
           </div>
         </div>
       </div>
       <input ref="fileInput" type="file" accept=".physdemo,.json,application/json" hidden @change="onFile" />
-      <span class="status">{{ state.status }}</span>
+      <button class="btn help-btn" title="快捷键与上手指南 (?)" aria-label="打开帮助" @click="emit('help')">?</button>
+      <span class="status" role="status" :title="state.status">{{ state.status }}</span>
     </div>
   </header>
 </template>
 
 <style scoped>
 .topbar {
-  height: 44px;
+  /* 一行放不下时整组折行：宁可多占一行，也不让按钮被压扁、文字溢出 */
+  min-height: 44px;
   flex: none;
   display: flex;
   align-items: center;
-  gap: 18px;
-  padding: 0 14px;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 5px 14px;
   background: var(--panel);
   border-bottom: 0.5px solid var(--line);
   position: relative;
@@ -232,6 +262,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
   background: transparent;
   font-family: inherit;
   width: 190px;
+  flex: none;
   border-radius: 0 4px 4px 0;
 }
 
@@ -239,10 +270,12 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
   background: var(--panel-2);
 }
 
+/* 场景名是 input，浏览器默认焦点环被去掉后必须补一个可见提示 */
 .scene-name:focus {
   outline: none;
   background: var(--panel-2);
   color: var(--text);
+  box-shadow: 0 0 0 1.5px var(--accent);
 }
 
 .btn:disabled {
@@ -258,6 +291,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
 .controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -276,11 +310,13 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
   margin-left: auto;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .seg {
   display: flex;
+  flex: none;
   border: 0.5px solid var(--line-strong);
   border-radius: 6px;
   overflow: hidden;
@@ -295,6 +331,7 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
   color: var(--text-2);
   cursor: pointer;
   font-family: inherit;
+  white-space: nowrap;
 }
 
 .seg-btn.on {
@@ -332,6 +369,13 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
   height: 16px;
   background: var(--line-strong);
   margin: 0 2px;
+}
+
+.help-btn {
+  width: 26px;
+  padding: 0;
+  font-weight: 600;
+  justify-content: center;
 }
 
 .file-wrap {

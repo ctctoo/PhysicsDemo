@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   engine,
   hasSimulation,
@@ -16,9 +16,14 @@ import {
   beginCoordDraft,
   updateCoordDraft,
   commitCoordDraft,
+  cancelCoordDraft,
+  withHistory,
   selectCoord,
   markViewportDirty,
+  bumpRender,
+  renderRevision,
 } from '../store';
+import { startLoop } from '../loop';
 import { drawCoordinateSystems, drawCoordDraft, hitCoordinate } from '../coordinate-layer';
 import type { CoordHandleKind } from '../coordinate-layer';
 import { basis, degrees, normalizeRotation, snapAngle } from '../coordinates';
@@ -32,7 +37,7 @@ import {
   type CoordFrame,
 } from '../analysis';
 import { FORCE_META, vlen, vscale, type AppliedForce, type Vec2 } from '../physics-state';
-import { blueprintPoints, entityBounds, num, bool, inclineEnds, linkEnds } from '../scene';
+import { blueprintPoints, entityBounds, num, bool, inclineEnds, linkEnds, hasExplicitEnds, endBodyId, syncLinkGeometry, pendulumEnds, pendulumBobId } from '../scene';
 import { resolvePaths } from '../paths';
 import { collectTargets, snapEntity, snapPoint, snapVertex } from '../snap';
 import type { SnapKind, SnapTargets } from '../snap';
@@ -45,21 +50,75 @@ const cam = { scale: 50, ox: 28, oy: 480, w: 800, h: 520 };
 const base = { scale: 50, ox: 28, oy: 480 };
 /** 视口归属当前实验文档：切换标签时由 restoreRuntime 原地写回，绝不替换对象 */
 const view = state.viewport;
-let panning: { x: number; y: number; px: number; py: number } | null = null;
 
 const WORLD_W = 18;
 const WORLD_H = 10;
 const GRID_SNAP = 0.5;
+/** 超过这个像素位移才算「拖动」：低于阈值的一次按下-抬起只是选择 */
+const DRAG_THRESHOLD = 3;
+/** 命中容差按屏幕像素计，缩放后手感一致（世界单位会随缩放变松/变紧） */
+const HIT_PX = 10;
+
+/** 当前按下的指针（含两指缩放用），key 为 pointerId */
+const pointers = new Map<number, { x: number; y: number }>();
+let panning: { pointerId: number; x: number; y: number; px: number; py: number } | null = null;
+/** 双指缩放：锚定缩放开始时中心点对应的世界坐标，中心移动即自然形成双指平移 */
+let pinch: { dist: number; wx: number; wy: number; zoom: number } | null = null;
 
 let ctx: CanvasRenderingContext2D | null = null;
-let raf = 0;
+let stopLoop: (() => void) | null = null;
 let ro: ResizeObserver | null = null;
+let lastDpr = 0;
 
 function applyView(): void {
   cam.scale = base.scale * view.zoom;
   cam.ox = base.ox + view.px;
   cam.oy = base.oy + view.py;
+  // 视口变化（缩放 / 平移 / 双指）也必须让画布重绘
+  bumpRender();
 }
+
+/**
+ * 面板上的开关直接 v-model 到 state.fbd / state.showXxx，不经过 store 的 setDisplayFlag，
+ * 所以画布要自己盯着这些「只影响画面」的字段：改动即失效，而不是等 500ms 兜底心跳。
+ */
+watch(
+  () => [
+    state.showGrid,
+    state.showVectors,
+    state.showTrail,
+    state.showImpacts,
+    state.snap,
+    state.smooth,
+    state.running,
+    state.selectedId,
+    state.selectedCoordId,
+    state.selectedVertex,
+    state.trail.length,
+    state.fbd.enabled,
+    state.fbd.view,
+    state.fbd.coord,
+    state.fbd.showAllForces,
+    state.fbd.showNet,
+    state.fbd.showComponents,
+    state.fbd.showAxes,
+    state.fbd.showValues,
+    state.fbd.autoScale,
+    state.fbd.vectorScale,
+    state.fbd.selectedForceId,
+  ],
+  () => bumpRender()
+);
+
+/** 切换文档 / 撤销 / 重置都会换掉 scene 对象：上一个场景的碰撞特效不能留在新画布上 */
+watch(
+  () => state.scene,
+  () => {
+    impactPulses.clear();
+    bodyFlashes.clear();
+    bumpRender();
+  }
+);
 
 function fitView(): void {
   view.zoom = 1;
@@ -69,24 +128,74 @@ function fitView(): void {
   markViewportDirty();
 }
 
+/**
+ * 一次指针会话。
+ * pointerId 用于多指归属（第二根手指不会接管第一根的拖动），
+ * active 用于区分「点击」与「拖动」：只有真正拖动过才允许销毁冻结解算、重建引擎。
+ */
 type Drag =
   | {
       kind: 'body';
+      pointerId: number;
+      active: boolean;
+      startClient: { x: number; y: number };
       id: string;
       start: Vec2Model;
       origin: { x: number; y: number };
       points: Vec2Model[] | null;
+      /** 不带 points 的组件（半圆环 / V 形谷 / 粗糙段 / 斜面）的关键边缘点，用于端点吸附 */
+      anchors: Vec2Model[] | null;
       targets: SnapTargets;
+      /** pointercancel / 中途失去捕获时用来还原 */
+      before: {
+        x: number;
+        y: number;
+        points: Vec2Model[] | null;
+        params: Record<string, string | number | boolean>;
+      };
     }
-  | { kind: 'vertex'; id: string; index: number; targets: SnapTargets }
-  | { kind: 'coord-draft' }
+  | {
+      kind: 'vertex';
+      pointerId: number;
+      active: boolean;
+      startClient: { x: number; y: number };
+      id: string;
+      index: number;
+      targets: SnapTargets;
+      before: {
+        x: number;
+        y: number;
+        points: Vec2Model[] | null;
+        params: Record<string, string | number | boolean>;
+      };
+    }
+  | {
+      kind: 'link-end';
+      pointerId: number;
+      active: boolean;
+      startClient: { x: number; y: number };
+      id: string;
+      which: 'a' | 'b';
+      targets: SnapTargets;
+      /** 首次真正拖动时把另一端按当前连接冻结（只做一次） */
+      froze: boolean;
+      before: {
+        x: number;
+        y: number;
+        points: Vec2Model[] | null;
+        params: Record<string, string | number | boolean>;
+      };
+    }
+  | { kind: 'coord-draft'; pointerId: number }
   | {
       kind: 'coord';
+      pointerId: number;
       id: string;
       handle: CoordHandleKind;
       start: Vec2Model;
       origin: Vec2Model;
       rotation: number;
+      before: { origin: Vec2Model; rotation: number; axisLength: number };
     };
 
 let drag: Drag | null = null;
@@ -109,6 +218,7 @@ function resize(): void {
   const parent = host.value;
   if (!el || !parent) return;
   const dpr = window.devicePixelRatio || 1;
+  lastDpr = dpr;
   const w = parent.clientWidth;
   const h = parent.clientHeight;
   cam.w = w;
@@ -119,7 +229,8 @@ function resize(): void {
   el.style.height = `${h}px`;
 
   const pad = 30;
-  const s = Math.min((w - pad * 2) / WORLD_W, (h - pad * 2) / WORLD_H);
+  // 视口极窄时 (w - 2*pad) 会变负 → scale 为负 → 坐标系镜像，这里兜一个正下限
+  const s = Math.max(4, Math.min((w - pad * 2) / WORLD_W, (h - pad * 2) / WORLD_H));
   base.scale = s;
   base.ox = (w - WORLD_W * s) / 2;
   base.oy = h - (h - WORLD_H * s) / 2;
@@ -337,8 +448,8 @@ function linkPoints(e: Entity): {
   return { a, b, aKind: 'world', bKind: 'world', aNear: false, bNear: false };
 }
 
-/** 端点标记：实心＝接到刚体，方块＝接到固定面，空心＝自由端（还没被接住） */
-function drawLinkEnd(p: Vec2Model, kind: string, color: string, near = false) {
+/** 端点标记：实心＝接到刚体，方块＝接到固定面，空心＝自由端，带芯圆＝用户固定在此点 */
+function drawLinkEnd(p: Vec2Model, kind: string, color: string, near = false, pinned = false) {
   if (!ctx) return;
   ctx.fillStyle = color;
   ctx.strokeStyle = color;
@@ -351,6 +462,14 @@ function drawLinkEnd(p: Vec2Model, kind: string, color: string, near = false) {
     ctx.fill();
   } else if (kind === 'surface') {
     ctx.fillRect(X - 2.5, Y - 2.5, 5, 5);
+  } else if (pinned) {
+    // 用户显式固定的端点：小芯 + 外圈，和「自动吸附」的空心端区分开
+    ctx.beginPath();
+    ctx.arc(X, Y, 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(X, Y, 4.5, 0, Math.PI * 2);
+    ctx.stroke();
   } else {
     // 自由端：空心圆表示"还没接住"，靠近物体时用强调色提示即将接上
     ctx.strokeStyle = near ? '#D85A30' : color;
@@ -392,8 +511,8 @@ function drawSpring(e: Entity) {
   ctx.lineTo(sx(b.x), sy(b.y));
   ctx.stroke();
 
-  drawLinkEnd(a, aKind, e.style.stroke, aNear);
-  drawLinkEnd(b, bKind, e.style.stroke, bNear);
+  drawLinkEnd(a, aKind, e.style.stroke, aNear, hasExplicitEnds(e) && !endBodyId(e, 'a'));
+  drawLinkEnd(b, bKind, e.style.stroke, bNear, hasExplicitEnds(e) && !endBodyId(e, 'b'));
 }
 
 function drawRope(e: Entity) {
@@ -431,8 +550,8 @@ function drawRope(e: Entity) {
   }
   ctx.restore();
 
-  drawLinkEnd(a, aKind, e.style.stroke, aNear);
-  drawLinkEnd(b, bKind, e.style.stroke, bNear);
+  drawLinkEnd(a, aKind, e.style.stroke, aNear, hasExplicitEnds(e) && !endBodyId(e, 'a'));
+  drawLinkEnd(b, bKind, e.style.stroke, bNear, hasExplicitEnds(e) && !endBodyId(e, 'b'));
 }
 
 function drawBelt(e: Entity) {
@@ -525,6 +644,164 @@ function drawBall(e: Entity) {
   ctx.fill();
 }
 
+/** 弹性缓冲垫：挡板外形 + 面向物体的弹簧纹 + 恢复系数标注 */
+function drawBumper(e: Entity) {
+  if (!ctx) return;
+  const t = num(e, 'thickness', 0.24);
+  const h = num(e, 'height', 1.4);
+  const X = sx(e.x - t / 2);
+  const Y = sy(e.y + h / 2);
+  const W = Math.max(3, t * cam.scale);
+  const H = h * cam.scale;
+
+  ctx.fillStyle = e.style.fill;
+  ctx.strokeStyle = e.style.stroke;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.rect(X, Y, W, H);
+  ctx.fill();
+  ctx.stroke();
+
+  // 弹簧纹：一段段折线，视觉上表明"这里会回弹"
+  const seg = Math.max(3, Math.round(h / 0.22));
+  ctx.strokeStyle = e.style.stroke;
+  ctx.lineWidth = 1.2;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (let i = 0; i <= seg; i += 1) {
+    const py = Y + (H * i) / seg;
+    const px = X + (i % 2 === 0 ? W * 0.22 : W * 0.78);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.stroke();
+
+  const eNow = num(e, 'restitution', 0.8);
+  ctx.fillStyle = '#1D9E75';
+  ctx.font = '11px sans-serif';
+  ctx.fillText(`e=${eNow.toFixed(2)}`, X + W + 6, Y + 12);
+}
+
+/** 单摆：悬点 + 摆线 + 摆球（摆球位置来自物理状态，暂停/播放都一致） */
+function drawPendulum(e: Entity) {
+  if (!ctx) return;
+  const { pivot, bob, radius } = pendulumEnds(e);
+  const st = state.states[pendulumBobId(e)];
+  const bx = st ? st.x : bob.x;
+  const by = st ? st.y : bob.y;
+
+  ctx.strokeStyle = '#8A877E';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(sx(pivot.x), sy(pivot.y));
+  ctx.lineTo(sx(bx), sy(by));
+  ctx.stroke();
+
+  // 悬点：实心小圆 + 外环，和"固定在该点"的连接件端点视觉一致
+  ctx.beginPath();
+  ctx.arc(sx(pivot.x), sy(pivot.y), 3.5, 0, Math.PI * 2);
+  ctx.fillStyle = '#5F5E5A';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(sx(pivot.x), sy(pivot.y), 6, 0, Math.PI * 2);
+  ctx.strokeStyle = '#8A877E';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(sx(bx), sy(by), radius * cam.scale, 0, Math.PI * 2);
+  ctx.fillStyle = '#E1F5EE';
+  ctx.fill();
+  ctx.strokeStyle = '#1D9E75';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  ctx.fillStyle = '#94918A';
+  ctx.font = '11px sans-serif';
+  ctx.fillText(`L=${num(e, 'length', 1.2).toFixed(2)}m`, sx(pivot.x) + 8, sy(pivot.y) - 8);
+}
+
+/**
+ * 电磁场区域：虚线框 + 电场箭头（沿 E 方向）+ 磁场符号（⊙ 向外 / ⊗ 向里）。
+ * 场区只对带电体施力，画成"半透明区域"而不是实体，避免看起来像障碍物。
+ */
+function drawEField(e: Entity) {
+  if (!ctx) return;
+  const w = num(e, 'width', 6);
+  const h = num(e, 'height', 4);
+  const X = sx(e.x - w / 2);
+  const Y = sy(e.y + h / 2);
+  const W = w * cam.scale;
+  const H = h * cam.scale;
+
+  ctx.fillStyle = e.style.fill;
+  ctx.fillRect(X, Y, W, H);
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = e.style.stroke;
+  ctx.lineWidth = 1.2;
+  ctx.strokeRect(X, Y, W, H);
+  ctx.setLineDash([]);
+
+  const E = num(e, 'E', 0);
+  if (E > 0) {
+    const dir = (num(e, 'edir', 90) * Math.PI) / 180;
+    const ux = Math.cos(dir);
+    const uy = Math.sin(dir);
+    const gap = 1.1;
+    const len = 0.34;
+    const color = 'rgba(8,145,178,0.65)';
+    for (let gx = -w / 2 + gap / 2; gx < w / 2; gx += gap) {
+      for (let gy = -h / 2 + gap / 2; gy < h / 2; gy += gap) {
+        const cx = e.x + gx;
+        const cy = e.y + gy;
+        drawArrow(
+          sx(cx - (ux * len) / 2),
+          sy(cy - (uy * len) / 2),
+          sx(cx + (ux * len) / 2),
+          sy(cy + (uy * len) / 2),
+          color
+        );
+      }
+    }
+  }
+
+  const B = num(e, 'B', 0);
+  if (B !== 0) {
+    const gap = 1.4;
+    ctx.strokeStyle = 'rgba(8,145,178,0.55)';
+    ctx.lineWidth = 1;
+    for (let gx = -w / 2 + gap / 2; gx < w / 2; gx += gap) {
+      for (let gy = -h / 2 + gap / 2; gy < h / 2; gy += gap) {
+        const px = sx(e.x + gx);
+        const py = sy(e.y + gy);
+        ctx.beginPath();
+        ctx.arc(px, py, 3, 0, Math.PI * 2);
+        ctx.stroke();
+        if (B > 0) {
+          ctx.beginPath();
+          ctx.arc(px, py, 1, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(8,145,178,0.55)';
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(px - 2.1, py - 2.1);
+          ctx.lineTo(px + 2.1, py + 2.1);
+          ctx.moveTo(px + 2.1, py - 2.1);
+          ctx.lineTo(px - 2.1, py + 2.1);
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  ctx.fillStyle = '#0891B2';
+  ctx.font = '11px sans-serif';
+  const bits: string[] = [];
+  if (E > 0) bits.push(`E=${E.toFixed(0)} N/C`);
+  if (B !== 0) bits.push(`B=${B.toFixed(2)} T ${B > 0 ? '⊙' : '⊗'}`);
+  if (bits.length) ctx.fillText(bits.join('  '), X + 4, Y + 13);
+}
+
 function drawVectors(e: Entity) {
   if (!ctx || !state.showVectors) return;
   if (e.type !== 'block' && e.type !== 'ball') return;
@@ -593,8 +870,40 @@ function drawSelection() {
     return;
   }
 
+  if (e.type === 'spring' || e.type === 'rope') {
+    // 两端都可拖：把手画在端点上，标签区分 A / B（检视态不可编辑，就不画可拖把手）
+    if (hasSimulation()) return;
+    const { a, b } = linkPoints(e);
+    for (const [p, label] of [[a, 'A'], [b, 'B']] as const) {
+      const X = sx(p.x);
+      const Y = sy(p.y);
+      ctx.beginPath();
+      ctx.arc(X, Y, 6.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#185FA5';
+      ctx.lineWidth = 1.5;
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#185FA5';
+      ctx.font = '10px sans-serif';
+      ctx.fillText(label, X + 9, Y - 9);
+    }
+    return;
+  }
+
   let b = entityBounds(e);
-  if (e.type === 'block' || e.type === 'ball') {
+  if (e.type === 'pendulum') {
+    // 摆球在帧里的 id 是 `${id}#bob`：选择框必须跟着当前摆角走，而不是初始位置
+    const { pivot, bob: rest, radius } = pendulumEnds(e);
+    const st = state.states[pendulumBobId(e)];
+    const bob = st ? { x: st.x, y: st.y } : rest;
+    b = {
+      minX: Math.min(pivot.x, bob.x - radius),
+      minY: Math.min(pivot.y, bob.y - radius),
+      maxX: Math.max(pivot.x, bob.x + radius),
+      maxY: Math.max(pivot.y, bob.y + radius),
+    };
+  } else if (e.type === 'block' || e.type === 'ball') {
     const s = currentPos(e);
     const w = e.type === 'ball' ? num(e, 'radius', 0.16) * 2 : num(e, 'width', 0.45);
     const h = e.type === 'ball' ? num(e, 'radius', 0.16) * 2 : num(e, 'height', 0.32);
@@ -626,6 +935,24 @@ const impactPulses = new Map<string, ImpactPulse>();
 const bodyFlashes = new Map<string, number>();
 const IMPACT_DURATION = 0.5;
 const FLASH_DURATION = 0.2;
+
+/**
+ * 特效是按 performance.now() 渐隐的动画，不是状态变化。
+ * 脏渲染下如果只看版本号，暂停时一次碰撞只会画出第一帧就「跳着消失」，
+ * 所以有存活特效时必须继续按帧重绘。
+ */
+function hasLiveEffects(): boolean {
+  if (!state.showImpacts) return false;
+  if (!impactPulses.size && !bodyFlashes.size) return false;
+  const now = performance.now();
+  for (const p of impactPulses.values()) {
+    if ((now - p.t0) / 1000 <= IMPACT_DURATION) return true;
+  }
+  for (const t0 of bodyFlashes.values()) {
+    if ((now - t0) / 1000 <= FLASH_DURATION) return true;
+  }
+  return false;
+}
 
 function drawImpacts() {
   if (!ctx || !state.showImpacts) return;
@@ -972,6 +1299,30 @@ function drawFBD(): void {
   }
 }
 
+/** 空画布引导：告诉用户两条上手路径（拖组件 / 开课本模板），并提示快捷键帮助 */
+function drawEmptyHint() {
+  if (!ctx) return;
+  const cx = cam.w / 2;
+  const cy = cam.h / 2;
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  ctx.fillStyle = '#5F5E5A';
+  ctx.font = '600 15px sans-serif';
+  ctx.fillText('画布是空的，从这里开始', cx, cy - 46);
+
+  ctx.fillStyle = '#8A877F';
+  ctx.font = '12px sans-serif';
+  ctx.fillText('① 从左侧组件库把组件拖进来，搭出你的实验', cx, cy - 14);
+  ctx.fillText('② 或点顶部「新建」，选一道课本例题模板，一键还原题目场景', cx, cy + 8);
+
+  ctx.fillStyle = '#185FA5';
+  ctx.font = '12px sans-serif';
+  ctx.fillText('按 ? 查看全部快捷键', cx, cy + 44);
+  ctx.restore();
+}
+
 function draw() {
   const canvas = canvasRef.value;
   if (!canvas) return;
@@ -985,8 +1336,11 @@ function draw() {
 
   drawGrid();
 
+  if (state.scene.entities.length === 0) drawEmptyHint();
+
   for (const e of state.scene.entities) {
-    if (e.type === 'ground') drawGround(e);
+    if (e.type === 'efield') drawEField(e);
+    else if (e.type === 'ground') drawGround(e);
     else if (e.type === 'incline') drawIncline(e);
     else if (e.type === 'belt') drawBelt(e);
   }
@@ -999,11 +1353,13 @@ function draw() {
     else if (e.type === 'block') drawBlock(e);
     else if (e.type === 'ball') drawBall(e);
     else if (e.type === 'wall') drawWall(e);
+    else if (e.type === 'bumper') drawBumper(e);
   }
 
   for (const e of state.scene.entities) {
     if (e.type === 'spring') drawSpring(e);
     else if (e.type === 'rope') drawRope(e);
+    else if (e.type === 'pendulum') drawPendulum(e);
   }
 
   // 坐标系图层：在物理对象之上、矢量与受力箭头之下（标注不参与碰撞）
@@ -1060,8 +1416,13 @@ function onWheel(ev: WheelEvent) {
   const wx = (mx - cam.ox) / cam.scale;
   const wy = (cam.oy - my) / cam.scale;
 
-  const factor = Math.exp(-ev.deltaY * 0.0015);
-  view.zoom = Math.min(4, Math.max(0.35, view.zoom * factor));
+  // deltaMode: 0=像素、1=行、2=页。Firefox 默认按「行」给 deltaY，不归一会一格跳十几倍
+  const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? cam.h : 1;
+  const factor = Math.exp(-ev.deltaY * unit * 0.0015);
+  const next = Math.min(4, Math.max(0.35, view.zoom * factor));
+  // 已经顶到缩放上下限：用钳制后的值重算锚点会让光标位置一格格漂移
+  if (next === view.zoom) return;
+  view.zoom = next;
   cam.scale = base.scale * view.zoom;
   view.px = mx - wx * cam.scale - base.ox;
   view.py = my + wy * cam.scale - base.oy;
@@ -1077,13 +1438,66 @@ function halfHeightOf(e: Entity): number {
   return 0;
 }
 
+/**
+ * 脏渲染：只有在「版本号变了 / 画布尺寸变了 / 跨屏导致 DPR 变了」时才真正重画。
+ * 暂停且无操作时不再以 60fps 全量重画网格、实体、坐标系与文字。
+ * 500ms 的兜底心跳用于兜住可能漏标的写入（宁可多画一帧，也不要留下花屏）。
+ */
+let lastDrawnRev = -1;
+let lastDrawnSize = '';
+let lastDrawnAt = 0;
+
 function loop() {
-  draw();
-  raf = requestAnimationFrame(loop);
+  const el = canvasRef.value;
+  const dpr = window.devicePixelRatio || 1;
+  if (el && dpr !== lastDpr) resize();
+
+  const sizeKey = `${cam.w}x${cam.h}`;
+  const rev = renderRevision();
+  const now = Date.now();
+  if (rev !== lastDrawnRev || sizeKey !== lastDrawnSize || now - lastDrawnAt > 500 || hasLiveEffects()) {
+    draw();
+    lastDrawnRev = rev;
+    lastDrawnSize = sizeKey;
+    lastDrawnAt = now;
+  }
 }
 
-function hitHandle(e: Entity, clientX: number, clientY: number): number {
+/** 弹簧/绳端点命中：返回被按住的端，未命中返回 null */
+function hitLinkEnd(e: Entity, clientX: number, clientY: number): 'a' | 'b' | null {
+  if (e.type !== 'spring' && e.type !== 'rope') return null;
   const el = canvasRef.value;
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  const mx = clientX - rect.left;
+  const my = clientY - rect.top;
+  const { a, b } = linkPoints(e);
+  if (Math.hypot(mx - sx(a.x), my - sy(a.y)) <= 10) return 'a';
+  if (Math.hypot(mx - sx(b.x), my - sy(b.y)) <= 10) return 'b';
+  return null;
+}
+
+/** 端点落点附近的动态刚体（球/滑块）：吸附半径按屏幕像素计，与对象大小无关地好点 */
+function nearestAttachableBody(selfId: string, p: Vec2Model, gapPx = 14): Entity | null {
+  let best: { e: Entity; d: number } | null = null;
+  const gap = gapPx / Math.max(1e-6, cam.scale);
+  for (const e of state.scene.entities) {
+    if (e.id === selfId) continue;
+    if (e.type !== 'block' && e.type !== 'ball') continue;
+    const st = state.states[e.id];
+    const cx = st ? st.x : e.x;
+    const cy = st ? st.y : e.y;
+    const r =
+      e.type === 'ball'
+        ? num(e, 'radius', 0.16)
+        : Math.hypot(num(e, 'width', 0.45) / 2, num(e, 'height', 0.32) / 2);
+    const d = Math.hypot(p.x - cx, p.y - cy) - r;
+    if (d <= gap && (!best || d < best.d)) best = { e, d };
+  }
+  return best?.e ?? null;
+}
+
+function hitHandle(e: Entity, clientX: number, clientY: number): number {  const el = canvasRef.value;
   if (!el) return -1;
   const rect = el.getBoundingClientRect();
   const mx = clientX - rect.left;
@@ -1105,7 +1519,11 @@ function hitHandle(e: Entity, clientX: number, clientY: number): number {
   return -1;
 }
 
-/** 坐标系命中：选中项的手柄优先，其次任意坐标系的轴/手柄 */
+/**
+ * 坐标系命中。
+ * axis 不再降级成 origin：轴很长，一旦等价于「拖动原点」，
+ * 轴下方的物体就永远点不中，只能先 Esc 取消坐标选中。
+ */
 function coordHitAt(p: Vec2Model): { cs: CoordinateSystem; handle: CoordHandleKind } | null {
   const list = coordinateSystems();
   const sel = list.find((c) => c.id === state.selectedCoordId);
@@ -1116,62 +1534,203 @@ function coordHitAt(p: Vec2Model): { cs: CoordinateSystem; handle: CoordHandleKi
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const cs = list[i];
     const h = hitCoordinate(cs, p, cam.scale);
-    if (h) return { cs, handle: h === 'axis' ? 'origin' : h };
+    if (h) return { cs, handle: h };
   }
   return null;
+}
+
+/**
+ * 进入编辑态。
+ * 只在指针真正越过拖拽阈值后调用：单纯「点一下选中」不应该 destroy 掉冻结的解算结果
+ * （接触状态、弹簧形变量、当前加速度全在引擎里，一销毁就只能退回初始数据）。
+ */
+function enterEditMode(): void {
+  beginEdit();
+  state.running = false;
+  engine.destroy();
+  state.states = {};
+  lastSnap = null;
+  bumpRender();
+}
+
+/** 双指开始：锚定中心点对应的世界坐标，缩放与平移用同一套变换 */
+function startPinch(): void {
+  const el = canvasRef.value;
+  if (!el) return;
+  const pts = [...pointers.values()];
+  if (pts.length < 2) return;
+  cancelDrag();
+  panning = null;
+  const rect = el.getBoundingClientRect();
+  const mx = (pts[0].x + pts[1].x) / 2 - rect.left;
+  const my = (pts[0].y + pts[1].y) / 2 - rect.top;
+  const scale0 = base.scale * view.zoom;
+  pinch = {
+    dist: Math.max(1, Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y)),
+    wx: (mx - (base.ox + view.px)) / scale0,
+    wy: (base.oy + view.py - my) / scale0,
+    zoom: view.zoom,
+  };
+  el.style.cursor = 'grabbing';
+}
+
+function updatePinch(): void {
+  const el = canvasRef.value;
+  if (!el || !pinch) return;
+  const pts = [...pointers.values()];
+  if (pts.length < 2) return;
+  const rect = el.getBoundingClientRect();
+  const mx = (pts[0].x + pts[1].x) / 2 - rect.left;
+  const my = (pts[0].y + pts[1].y) / 2 - rect.top;
+  const dist = Math.max(1, Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y));
+  const zoom = Math.min(4, Math.max(0.35, pinch.zoom * (dist / pinch.dist)));
+  view.zoom = zoom;
+  const scale = base.scale * zoom;
+  view.px = mx - pinch.wx * scale - base.ox;
+  view.py = my + pinch.wy * scale - base.oy;
+  applyView();
+}
+
+/** 回滚一次未完成的拖动：还原按下时的几何，且不产生撤销记录 */
+function revertDrag(session: Drag): void {
+  if (session.kind === 'body' || session.kind === 'vertex' || session.kind === 'link-end') {
+    const entity = state.scene.entities.find((x) => x.id === session.id);
+    if (entity) {
+      entity.x = session.before.x;
+      entity.y = session.before.y;
+      if (session.before.points) entity.points = session.before.points.map((q) => ({ ...q }));
+      entity.params = { ...session.before.params };
+    }
+    lastSnap = null;
+    state.snapHint = null;
+    endEdit();
+    if (session.active) rebuild();
+    return;
+  }
+  if (session.kind === 'coord') {
+    const cs = coordinateSystems().find((c) => c.id === session.id);
+    if (cs) {
+      cs.origin = { ...session.before.origin };
+      cs.rotation = session.before.rotation;
+      cs.display.axisLength = session.before.axisLength;
+    }
+    endEdit();
+    return;
+  }
+  cancelCoordDraft();
+}
+
+/** 中断当前拖动（系统手势 / 第二根手指按下 / 失去指针捕获） */
+function cancelDrag(): void {
+  const session = drag;
+  if (!session) return;
+  drag = null;
+  revertDrag(session);
 }
 
 function beginPointer(ev: PointerEvent) {
   const el = canvasRef.value;
   if (!el) return;
+  pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+  // 第二根手指：放弃单指会话，改做双指缩放 + 平移
+  if (pointers.size >= 2) {
+    startPinch();
+    el.setPointerCapture(ev.pointerId);
+    return;
+  }
+  if (pinch) return;
+  // 右键留给浏览器菜单（模板已 preventDefault），不能顺手开始拖动
+  if (ev.button === 2) return;
+
   const rect = el.getBoundingClientRect();
 
   if (ev.button === 1 || ev.altKey) {
-    panning = { x: ev.clientX, y: ev.clientY, px: view.px, py: view.py };
+    panning = { pointerId: ev.pointerId, x: ev.clientX, y: ev.clientY, px: view.px, py: view.py };
     el.setPointerCapture(ev.pointerId);
     el.style.cursor = 'grabbing';
     return;
   }
+  if (ev.button !== 0) return;
 
   const p = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
 
   // 坐标系工具：按下定原点，拖动定 X 轴正方向，松开确认
-  if (state.coordTool && ev.button === 0) {
+  if (state.coordTool) {
     beginCoordDraft(p);
-    drag = { kind: 'coord-draft' };
+    drag = { kind: 'coord-draft', pointerId: ev.pointerId };
     el.setPointerCapture(ev.pointerId);
     el.style.cursor = 'crosshair';
     return;
   }
 
-  // 坐标系是标注层，暂停检视态也允许编辑（不会触碰物理世界）
   const ch = coordHitAt(p);
-  if (ch && ev.button === 0) {
+  const hit = pick(p, HIT_PX, cam.scale);
+
+  // 手柄优先；轴只有在其下方没有物体时才抢点击（否则轴会挡住整片区域的物体）
+  if (ch && (ch.handle !== 'axis' || !hit)) {
+    if (ch.handle === 'axis') {
+      selectCoord(ch.cs.id);
+      return;
+    }
     beginEdit();
     selectCoord(ch.cs.id);
     drag = {
       kind: 'coord',
+      pointerId: ev.pointerId,
       id: ch.cs.id,
       handle: ch.handle,
       start: p,
       origin: { x: ch.cs.origin.x, y: ch.cs.origin.y },
       rotation: ch.cs.rotation,
+      before: {
+        origin: { ...ch.cs.origin },
+        rotation: ch.cs.rotation,
+        axisLength: ch.cs.display.axisLength,
+      },
     };
     el.setPointerCapture(ev.pointerId);
     return;
   }
 
   /**
-   * 已经跑起来的实验处于「暂停 & 检视」态：点击只做选择，不再摧毁物理世界。
-   * 原来的实现会 engine.destroy() + 清空 states，一点击就把冻结的位置、
-   * 接触状态、弹簧形变量全部丢掉，受力分析只能退回初始数据。
+   * 已经跑起来的实验处于「暂停 & 检视」态：点击只做选择，不摧毁物理世界。
    * 需要编辑组件时按「重置」回到编辑态即可。
    */
   if (hasSimulation()) {
-    const id = pick(p)?.id ?? null;
+    const id = hit?.id ?? null;
     // 冻结态点空白处也要能取消坐标系选中（inspectEntity 只在 id 变化时调用 select）
     if (!id && state.selectedCoordId) selectCoord(null);
     inspectEntity(id);
+    return;
+  }
+
+  /**
+   * 弹簧/绳两端：端点优先于整块拖动。
+   * 不需要先选中组件——直接按住端点就能拖，靠近球/滑块时松手即连接。
+   */
+  for (let i = state.scene.entities.length - 1; i >= 0; i -= 1) {
+    const e = state.scene.entities[i];
+    const end = hitLinkEnd(e, ev.clientX, ev.clientY);
+    if (!end) continue;
+    select(e.id);
+    drag = {
+      kind: 'link-end',
+      pointerId: ev.pointerId,
+      active: false,
+      startClient: { x: ev.clientX, y: ev.clientY },
+      id: e.id,
+      which: end,
+      targets: collectTargets(state.scene, e.id, framePaths),
+      froze: false,
+      before: {
+        x: e.x,
+        y: e.y,
+        points: e.points ? e.points.map((q) => ({ ...q })) : null,
+        params: { ...e.params },
+      },
+    };
+    el.setPointerCapture(ev.pointerId);
     return;
   }
 
@@ -1179,42 +1738,72 @@ function beginPointer(ev: PointerEvent) {
   if (selected) {
     const handle = hitHandle(selected, ev.clientX, ev.clientY);
     if (handle >= 0) {
-      beginEdit();
       selectVertex(handle);
-      state.running = false;
-      engine.destroy();
-      state.states = {};
-      lastSnap = null;
       drag = {
         kind: 'vertex',
+        pointerId: ev.pointerId,
+        active: false,
+        startClient: { x: ev.clientX, y: ev.clientY },
         id: selected.id,
         index: handle,
         targets: collectTargets(state.scene, selected.id, framePaths),
+        before: {
+          x: selected.x,
+          y: selected.y,
+          points: selected.points ? selected.points.map((q) => ({ ...q })) : null,
+          params: { ...selected.params },
+        },
       };
       el.setPointerCapture(ev.pointerId);
       return;
     }
   }
 
-  const hit = pick(p);
   if (!hit) {
     select(null);
     return;
   }
 
-  beginEdit();
-  state.running = false;
-  engine.destroy();
-  state.states = {};
   select(hit.id);
-  lastSnap = null;
+  /**
+   * 蓝图型组件（半圆环 / V 形谷 / 粗糙段）与斜面没有 entity.points，
+   * 但它们的开口两端就是画面上的「边缘」。整块拖动时把这些点登记为吸附锚点，
+   * 否则只能按「底边中点贴表面」处理，边缘永远吸不上别的组件。
+   */
+  const anchors = (() => {
+    const bp = blueprintPoints(hit);
+    if (bp && bp.length >= 2) {
+      return [
+        { x: bp[0].x, y: bp[0].y },
+        { x: bp[bp.length - 1].x, y: bp[bp.length - 1].y },
+      ];
+    }
+    if (hit.type === 'incline') {
+      const { a, b } = inclineEnds(hit);
+      return [
+        { x: a.x, y: a.y },
+        { x: b.x, y: b.y },
+      ];
+    }
+    return null;
+  })();
   drag = {
     kind: 'body',
+    pointerId: ev.pointerId,
+    active: false,
+    startClient: { x: ev.clientX, y: ev.clientY },
     id: hit.id,
     start: p,
     origin: { x: hit.x, y: hit.y },
     points: hit.points ? hit.points.map((q) => ({ ...q })) : null,
+    anchors,
     targets: collectTargets(state.scene, hit.id, framePaths),
+    before: {
+      x: hit.x,
+      y: hit.y,
+      points: hit.points ? hit.points.map((q) => ({ ...q })) : null,
+      params: { ...hit.params },
+    },
   };
   el.setPointerCapture(ev.pointerId);
 }
@@ -1222,12 +1811,33 @@ function beginPointer(ev: PointerEvent) {
 function onPointerMove(ev: PointerEvent) {
   const el = canvasRef.value;
   if (!el) return;
+  if (pointers.has(ev.pointerId)) pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+  if (pinch) {
+    updatePinch();
+    return;
+  }
 
   if (panning) {
+    if (ev.pointerId !== panning.pointerId) return;
     view.px = panning.px + (ev.clientX - panning.x);
     view.py = panning.py + (ev.clientY - panning.y);
     applyView();
     return;
+  }
+
+  // 其他指针（另一根手指）不得推进当前会话
+  if (drag && ev.pointerId !== drag.pointerId) return;
+
+  /**
+   * 点击与拖拽分离：位移不足阈值时什么都不做，
+   * 这样「点一下看看受力」不会销毁冻结的引擎状态。
+   */
+  if (drag && (drag.kind === 'body' || drag.kind === 'vertex' || drag.kind === 'link-end') && !drag.active) {
+    const moved = Math.hypot(ev.clientX - drag.startClient.x, ev.clientY - drag.startClient.y);
+    if (moved < DRAG_THRESHOLD) return;
+    drag.active = true;
+    enterEditMode();
   }
 
   const rect = el.getBoundingClientRect();
@@ -1238,6 +1848,7 @@ function onPointerMove(ev: PointerEvent) {
     if (d) {
       const dx = p.x - d.origin.x;
       const dy = p.y - d.origin.y;
+      // updateCoordDraft 内部已经 bumpRender（草稿方向每帧都在变）
       if (Math.hypot(dx, dy) > 0.05) updateCoordDraft(Math.atan2(dy, dx), ev.shiftKey);
     }
     return;
@@ -1260,6 +1871,7 @@ function onPointerMove(ev: PointerEvent) {
         cs.display.axisLength = Math.max(0.5, Math.min(12, L));
       }
     }
+    bumpRender();
     el.style.cursor = 'crosshair';
     return;
   }
@@ -1275,22 +1887,88 @@ function onPointerMove(ev: PointerEvent) {
       return;
     }
     if (hasSimulation()) {
-      el.style.cursor = pick(p) ? 'pointer' : 'default';
+      el.style.cursor = pick(p, HIT_PX, cam.scale) ? 'pointer' : 'default';
       return;
+    }
+    for (let i = state.scene.entities.length - 1; i >= 0; i -= 1) {
+      if (hitLinkEnd(state.scene.entities[i], ev.clientX, ev.clientY)) {
+        el.style.cursor = 'crosshair';
+        return;
+      }
     }
     const selected = state.scene.entities.find((x) => x.id === state.selectedId);
     if (selected && hitHandle(selected, ev.clientX, ev.clientY) >= 0) {
       el.style.cursor = 'crosshair';
       return;
     }
-    el.style.cursor = pick(p) ? 'move' : 'default';
+    el.style.cursor = pick(p, HIT_PX, cam.scale) ? 'move' : 'default';
     return;
   }
 
-  if (!drag || (drag.kind !== 'body' && drag.kind !== 'vertex')) return;
+  if (!drag || (drag.kind !== 'body' && drag.kind !== 'vertex' && drag.kind !== 'link-end')) return;
   const active = drag;
   const entity = state.scene.entities.find((x) => x.id === active.id);
-  if (!entity) return;
+  if (!entity) {
+    // 实体已在拖拽中被删除：结束会话，否则下一次 move 还会接着找它
+    drag = null;
+    endEdit();
+    return;
+  }
+
+  if (drag.kind === 'link-end') {
+    /**
+     * 首次真正拖动时把两端冻结成显式坐标：
+     * 之前走自动吸附，若只改一端而另一端继续自动找最近物体，松手后它会跳到别处。
+     */
+    if (!drag.froze) {
+      if (!hasExplicitEnds(entity)) {
+        const view = state.linkViews[entity.id];
+        const ends = linkEnds(entity);
+        entity.x = view?.a?.x ?? ends.a.x;
+        entity.y = view?.a?.y ?? ends.a.y;
+        entity.params.bx = view?.b?.x ?? ends.b.x;
+        entity.params.by = view?.b?.y ?? ends.b.y;
+        entity.params.aBody = view?.a?.kind === 'body' && view.a.bodyId ? view.a.bodyId : '';
+        entity.params.bBody = view?.b?.kind === 'body' && view.b.bodyId ? view.b.bodyId : '';
+      }
+      drag.froze = true;
+    }
+
+    const snapCtx = { targets: drag.targets, scale: cam.scale, grid: GRID_SNAP, enabled: state.snap, last: lastSnap };
+    const res = snapPoint(snapCtx, p);
+    let q = { x: p.x + res.dx, y: p.y + res.dy };
+    // 落点附近有球/滑块时优先连上它，落点取物体中心（与物理锚点同一口径）
+    const target = nearestAttachableBody(entity.id, q);
+    if (target) {
+      const st = state.states[target.id];
+      q = { x: st ? st.x : target.x, y: st ? st.y : target.y };
+    }
+    if (drag.which === 'a') {
+      entity.x = q.x;
+      entity.y = q.y;
+    } else {
+      entity.params.bx = q.x;
+      entity.params.by = q.y;
+    }
+    entity.params[`${drag.which}Body`] = target ? target.id : '';
+    syncLinkGeometry(entity);
+    lastSnap = target
+      ? { point: q, kind: 'endpoint' }
+      : res.kind
+        ? { point: q, kind: res.kind }
+        : null;
+    engine.destroy();
+    state.states = {};
+    rebuild();
+    state.snapHint = target
+      ? { x: q.x, y: q.y, kind: 'endpoint', guideX: null, guideY: null }
+      : res.kind
+        ? { x: q.x, y: q.y, kind: res.kind, guideX: res.guideX, guideY: res.guideY }
+        : null;
+    bumpRender();
+    el.style.cursor = 'crosshair';
+    return;
+  }
 
   if (drag.kind === 'vertex' && entity.type === 'incline') {
     // 拖斜面的下端点：反算朝向、倾角与斜面长（高端固定在组件位置）
@@ -1318,6 +1996,18 @@ function onPointerMove(ev: PointerEvent) {
   }
 
   if (drag.kind === 'vertex' && entity.points) {
+    /**
+     * 拖拽途中按 Delete 会 splice 掉顶点，旧索引此时指向别的点，
+     * 继续写入会「跳变」甚至向数组末尾追加一个新点。这里直接放弃这次拖动。
+     */
+    if (drag.index < 0 || drag.index >= entity.points.length) {
+      const stale = drag;
+      drag = null;
+      endEdit();
+      if (stale.active) rebuild();
+      state.status = '顶点已被删除，拖动已取消';
+      return;
+    }
     const snapCtx = { targets: drag.targets, scale: cam.scale, grid: GRID_SNAP, enabled: state.snap, last: lastSnap };
     const res = snapVertex(snapCtx, p);
     const point = { x: p.x + res.dx, y: p.y + res.dy };
@@ -1326,6 +2016,7 @@ function onPointerMove(ev: PointerEvent) {
     state.snapHint = res.kind
       ? { x: point.x, y: point.y, kind: res.kind, guideX: res.guideX, guideY: res.guideY }
       : null;
+    bumpRender();
     el.style.cursor = 'crosshair';
     return;
   }
@@ -1336,15 +2027,17 @@ function onPointerMove(ev: PointerEvent) {
 
     const want = { x: drag.origin.x + dx, y: drag.origin.y + dy };
     const wantPoints = drag.points ? drag.points.map((q) => ({ x: q.x + dx, y: q.y + dy })) : null;
+    const wantAnchors = drag.anchors ? drag.anchors.map((q) => ({ x: q.x + dx, y: q.y + dy })) : null;
     const snapCtx = { targets: drag.targets, scale: cam.scale, grid: GRID_SNAP, enabled: state.snap, last: lastSnap };
     const res = snapEntity(snapCtx, want, {
       points: wantPoints,
+      anchors: wantAnchors,
       halfHeight: halfHeightOf(entity),
     });
     dx += res.dx;
     dy += res.dy;
 
-    const probe = wantPoints?.[0] ?? want;
+    const probe = wantPoints?.[0] ?? wantAnchors?.[0] ?? want;
     lastSnap = res.kind ? { point: { x: probe.x + res.dx, y: probe.y + res.dy }, kind: res.kind } : null;
     state.snapHint = res.kind
       ? {
@@ -1361,48 +2054,130 @@ function onPointerMove(ev: PointerEvent) {
     if (entity.type === 'track' && drag.points) {
       entity.points = drag.points.map((q) => ({ x: q.x + dx, y: q.y + dy }));
     }
+    // 弹簧/绳若已进入显式模式，B 端存的是绝对坐标，必须跟着整体平移
+    const bbx = drag.before.params.bx;
+    const bby = drag.before.params.by;
+    if (typeof bbx === 'number' && typeof bby === 'number') {
+      entity.params.bx = bbx + dx;
+      entity.params.by = bby + dy;
+    }
+    bumpRender();
   }
   el.style.cursor = 'move';
 }
 
+function releaseCapture(el: HTMLCanvasElement | null, pointerId: number): void {
+  if (!el) return;
+  try {
+    if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
+  } catch {
+    /* 捕获已被系统回收 */
+  }
+  el.style.cursor = 'default';
+}
+
 function onPointerUp(ev: PointerEvent) {
   const el = canvasRef.value;
+  pointers.delete(ev.pointerId);
+
+  if (pinch) {
+    if (pointers.size < 2) {
+      pinch = null;
+      // 缩放/平移结束写一次，不随每帧触发保存
+      markViewportDirty();
+      releaseCapture(el, ev.pointerId);
+    }
+    return;
+  }
+
   if (panning) {
+    if (ev.pointerId !== panning.pointerId) return;
     panning = null;
-    // 平移结束才写一次，不随每一帧触发保存
     markViewportDirty();
-    if (el) {
-      el.releasePointerCapture(ev.pointerId);
-      el.style.cursor = 'default';
-    }
+    releaseCapture(el, ev.pointerId);
     return;
   }
-  if (!drag) return;
-  const kind = drag.kind;
+
+  if (!drag || ev.pointerId !== drag.pointerId) return;
+  const session = drag;
   drag = null;
-  if (kind === 'coord-draft') {
+  releaseCapture(el, ev.pointerId);
+
+  if (session.kind === 'coord-draft') {
     commitCoordDraft();
-    if (el) {
-      el.releasePointerCapture(ev.pointerId);
-      el.style.cursor = 'default';
-    }
     return;
   }
-  if (kind === 'coord') {
+  if (session.kind === 'coord') {
     // 坐标系不进物理世界，编辑不需要 rebuild，也不该重置冻结的仿真
     touch();
     endEdit();
-    if (el) el.releasePointerCapture(ev.pointerId);
+    return;
+  }
+  if (!session.active) {
+    // 只是一次点击：选择已在 pointerdown 完成，不重建、不写盘、不丢冻结帧
+    lastSnap = null;
+    state.snapHint = null;
+    bumpRender();
     return;
   }
   lastSnap = null;
   state.snapHint = null;
   touch();
   endEdit();
-  if (el) {
-    el.releasePointerCapture(ev.pointerId);
-    rebuild();
+  rebuild();
+}
+
+/**
+ * pointercancel 的语义是「取消」，不是「提交」。
+ * 过去它和 pointerup 共用一个处理函数：系统手势或触控中断会凭空生成一个坐标系。
+ */
+function onPointerCancel(ev: PointerEvent) {
+  const el = canvasRef.value;
+  pointers.delete(ev.pointerId);
+
+  if (pinch) {
+    if (pointers.size < 2) {
+      pinch = null;
+      markViewportDirty();
+      releaseCapture(el, ev.pointerId);
+    }
+    return;
   }
+  if (panning) {
+    if (ev.pointerId !== panning.pointerId) return;
+    panning = null;
+    markViewportDirty();
+    releaseCapture(el, ev.pointerId);
+    return;
+  }
+  if (!drag || ev.pointerId !== drag.pointerId) return;
+  const session = drag;
+  drag = null;
+  releaseCapture(el, ev.pointerId);
+  revertDrag(session);
+  state.status = '拖动已取消';
+}
+
+/** 指针捕获被系统或其它元素夺走时，会话不能残留，否则下一次点击会「接着上次拖」 */
+function onLostCapture(ev: PointerEvent) {
+  // 双指缩放期间任何一根手指失去捕获，都要结束缩放（否则 move 会一直被 updatePinch 吞掉）
+  if (pinch) {
+    pointers.delete(ev.pointerId);
+    if (pointers.size < 2) {
+      pinch = null;
+      markViewportDirty();
+    }
+    return;
+  }
+  if (panning && panning.pointerId === ev.pointerId) {
+    panning = null;
+    markViewportDirty();
+    return;
+  }
+  if (!drag || drag.pointerId !== ev.pointerId) return;
+  const session = drag;
+  drag = null;
+  revertDrag(session);
 }
 
 function onDoubleClick(ev: MouseEvent) {
@@ -1427,9 +2202,13 @@ function onDoubleClick(ev: MouseEvent) {
     const dist = Math.hypot(p.x - proj.x, p.y - proj.y);
     if (dist < best.dist) best = { index: i, dist, point: proj };
   }
-  if (best.index < 0 || best.dist > 14 / cam.scale) return;
+  if (best.index < 0 || best.dist > HIT_PX / cam.scale) return;
 
-  entity.points.splice(best.index + 1, 0, { x: best.point.x, y: best.point.y });
+  // 双击插点过去是直接 splice：删除顶点能撤销、插入不能，同一个编辑动作两套规则
+  withHistory(() => {
+    entity.points!.splice(best.index + 1, 0, { x: best.point.x, y: best.point.y });
+  });
+  selectVertex(best.index + 1);
   touch();
   if (!state.running) rebuild();
 }
@@ -1439,12 +2218,18 @@ onMounted(() => {
   ro = new ResizeObserver(() => resize());
   if (host.value) ro.observe(host.value);
   canvasRef.value?.addEventListener('wheel', onWheel, { passive: false });
-  raf = requestAnimationFrame(loop);
+  stopLoop = startLoop(loop);
 });
 
 onBeforeUnmount(() => {
-  cancelAnimationFrame(raf);
+  stopLoop?.();
   ro?.disconnect();
+  // 过去只停了 rAF：反复挂载会把 wheel 监听一层层叠上去
+  canvasRef.value?.removeEventListener('wheel', onWheel);
+  pointers.clear();
+  drag = null;
+  panning = null;
+  pinch = null;
 });
 </script>
 
@@ -1452,10 +2237,14 @@ onBeforeUnmount(() => {
   <div ref="host" class="stage">
     <canvas
       ref="canvasRef"
+      tabindex="0"
+      aria-label="实验画布：点击选中物体，拖动移动，滚轮缩放，Alt 或中键拖拽平移；方向键微调选中对象"
       @pointerdown="beginPointer"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
-      @pointercancel="onPointerUp"
+      @pointercancel="onPointerCancel"
+      @lostpointercapture="onLostCapture"
+      @contextmenu.prevent
       @dblclick="onDoubleClick"
     ></canvas>
     <button class="fit" @click="fitView">适应窗口</button>
@@ -1474,6 +2263,16 @@ onBeforeUnmount(() => {
 canvas {
   display: block;
   touch-action: none;
+}
+
+/* 画布可以聚焦（方向键微调选中对象），键盘进入时要能看见焦点 */
+canvas:focus {
+  outline: none;
+}
+
+canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .fit {

@@ -3,13 +3,22 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
+    "desktop": "npm run build && electron .",
+    "dist:win": "npm run build && node scripts/prepare-electron.mjs && electron-builder --win --x64",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test": "npm run check:physics && npm run check:templates && npm run check:runtime && npm run check:workspace && npm run check:field && npm run check:pick && npm run check:components && npm run check:coordinate",
     "check:physics": "esbuild scripts/physics-check.ts --bundle --platform=node --format=cjs --outfile=.audit/physics-check.cjs --log-level=error && node .audit/physics-check.cjs",
     "check:runtime": "esbuild scripts/smoke-runtime.ts --bundle --platform=node --format=cjs --outfile=.audit/smoke-runtime.cjs --log-level=error && node .audit/smoke-runtime.cjs",
-    "check:workspace": "esbuild scripts/workspace-check.ts --bundle --platform=node --format=cjs --outfile=.audit/workspace-check.cjs --log-level=error && node .audit/workspace-check.cjs"
+    "check:workspace": "esbuild scripts/workspace-check.ts --bundle --platform=node --format=cjs --outfile=.audit/workspace-check.cjs --log-level=error && node .audit/workspace-check.cjs",
+    "check:templates": "esbuild scripts/templates-check.ts --bundle --platform=node --format=cjs --outfile=.audit/templates-check.cjs --log-level=error && node .audit/templates-check.cjs",
+    "check:components": "esbuild scripts/components-check.ts --bundle --platform=node --format=cjs --outfile=.audit/components-check.cjs --log-level=error && node .audit/components-check.cjs",
+    "check:coordinate": "esbuild scripts/coordinate-check.ts --bundle --platform=node --format=cjs --outfile=.audit/coordinate-check.cjs --log-level=error && node .audit/coordinate-check.cjs",
+    "check:pick": "esbuild scripts/pick-check.ts --bundle --platform=node --format=cjs --outfile=.audit/pick-check.cjs --log-level=error && node .audit/pick-check.cjs",
+    "check:field": "esbuild scripts/field-check.ts --bundle --platform=node --format=cjs --outfile=.audit/field-check.cjs --log-level=error && node .audit/field-check.cjs"
   },
   "dependencies": {
     "planck": "^1.0.0",
@@ -17,6 +26,8 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.1",
+    "electron": "^45.3.2",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.7",
     "vue-tsc": "^2.2.0"

@@ -10,8 +10,23 @@ import type { ImportSource, PersistenceAdapter } from './PersistenceAdapter';
 
 export class DocumentRepository {
   private cache = new Map<string, ExperimentDocument>();
+  /** 缓存上限：一份文档包含撤销栈（60 条场景 JSON）与轨迹，关掉的标签必须能真正释放 */
+  private static readonly MAX_CACHE = 12;
 
   constructor(readonly adapter: PersistenceAdapter) {}
+
+  /** 关闭标签后调用：释放该文档在内存里的全部副本 */
+  evict(id: string): void {
+    this.cache.delete(id);
+  }
+
+  private trim(): void {
+    while (this.cache.size > DocumentRepository.MAX_CACHE) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
+  }
 
   peek(id: string): ExperimentDocument | undefined {
     return this.cache.get(id);
@@ -32,20 +47,32 @@ export class DocumentRepository {
     if (!raw) return null;
     const doc = rehydrateDocument(raw);
     this.cache.set(doc.id, doc);
+    this.trim();
     return doc;
   }
 
-  /** 写入前做一次深拷贝 + 版本号推进；旧内容不得覆盖新内容由 AutoSaveManager 保证 */
-  async put(doc: ExperimentDocument, reason: SaveReason = 'manual'): Promise<DocumentMetadata> {
-    const plain = deepClone(doc);
+  /**
+   * 写入前推进版本号；旧内容不得覆盖新内容由 AutoSaveManager 保证。
+   * owned=true 表示调用方已经把文档快照的所有权交出来（自动保存队列中的
+   * PendingItem），可以原地写入 updatedAt，省掉一次整场景深拷贝。
+   */
+  async put(
+    doc: ExperimentDocument,
+    reason: SaveReason = 'manual',
+    opts: { owned?: boolean } = {}
+  ): Promise<DocumentMetadata> {
+    const plain = opts.owned ? doc : deepClone(doc);
     plain.updatedAt = Date.now();
     plain.simulation.checkpointId = reason === 'checkpoint' ? `cp-${plain.updatedAt}` : plain.simulation.checkpointId;
     await this.adapter.save(plain);
     this.cache.set(plain.id, plain);
+    this.trim();
     return metadataOf(plain, reason);
   }
 
   async delete(id: string): Promise<void> {
+    // 先删检查点：主文档删掉后，残留检查点会在崩溃恢复时把该实验「复活」
+    await this.adapter.deleteCheckpoint(id);
     await this.adapter.delete(id);
     this.cache.delete(id);
   }
@@ -73,8 +100,8 @@ export class DocumentRepository {
     await this.adapter.saveCheckpoint(deepClone(doc));
   }
 
-  async loadLatestCheckpoint(): Promise<ExperimentDocument | null> {
-    const doc = await this.adapter.loadLatestCheckpoint();
+  async loadLatestCheckpoint(allowedIds?: readonly string[]): Promise<ExperimentDocument | null> {
+    const doc = await this.adapter.loadLatestCheckpoint(allowedIds);
     return doc ? rehydrateDocument(doc) : null;
   }
 }

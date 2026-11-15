@@ -45,6 +45,10 @@ export class AutoSaveManager {
   private writtenRevision = new Map<string, number>();
   private suspended = new Set<string>();
   private dirtyWhileSuspended = new Set<string>();
+  /** 按文档记录失败原因：一份文档失败不能把另一份的保存结果判成失败 */
+  private errors = new Map<string, string>();
+  /** 正在写的文档：检查点跳过它，避免同一个文档在队列里越堆越多 */
+  private inFlight = new Set<string>();
   private chain: Promise<void> = Promise.resolve();
   private checkpointTimer: ReturnType<typeof setInterval> | null = null;
   private debounceMs: number;
@@ -180,39 +184,61 @@ export class AutoSaveManager {
           continue;
         }
         this.setState('saving', id);
+        this.inFlight.add(id);
         try {
-          await this.repository.put(item.doc, item.reason);
+          // PendingItem 是 capture() 产生的独占快照，Repository 可以直接接管
+          await this.repository.put(item.doc, item.reason, { owned: true });
           this.writtenRevision.set(id, item.doc.revision);
           this.writes += 1;
           this.lastSavedAt = Date.now();
-          this.lastError = '';
+          this.errors.delete(id);
+          if (!this.errors.size) this.lastError = '';
           this.onSaved?.(item.doc, item.reason);
         } catch (err) {
           if (!this.pending.has(id)) this.pending.set(id, item);
           this.fail(err, id);
           failed = true;
           break;
+        } finally {
+          this.inFlight.delete(id);
         }
       }
       if (failed) return;
       // 写入期间产生的新修改已合并进 pending，继续下一轮
     }
-    this.setState(this.pending.size ? 'dirty' : 'saved');
+    /**
+     * 收尾状态不能覆盖错误：过去 drain 结束一律写 dirty/saved，
+     * 把刚刚 fail() 设置的 error 抹掉，界面于是显示「已保存」而实际没写进去。
+     * 报错时必须指向真正失败的那一份文档：activeDocId 是「最后写入成功的文档」，
+     * 拿它去报错会把别的标签标成失败。
+     */
+    if (this.errors.size) {
+      const failedId = this.errors.keys().next().value as string | undefined;
+      this.setState('error', failedId ?? undefined);
+    } else {
+      this.setState(this.pending.size ? 'dirty' : 'saved');
+    }
   }
 
   private fail(err: unknown, docId: string | null, item?: PendingItem): void {
-    this.lastError = err instanceof Error ? err.message : String(err);
+    const message = err instanceof Error ? err.message : String(err);
+    this.lastError = message;
+    if (docId) this.errors.set(docId, message);
     if (item && docId && !this.pending.has(docId)) this.pending.set(docId, item);
     this.setState('error', docId);
   }
 
-  /** 立即保存一份文档并返回是否成功（手动保存 / 切换标签前的强制落盘） */
+  /**
+   * 立即保存一份文档并返回是否成功（手动保存 / 切换标签前的强制落盘）。
+   * 成功与否只看这份文档：全局 status 可能因为别的文档失败而停在 error。
+   */
   async saveNow(doc: ExperimentDocument, reason: SaveReason = 'manual'): Promise<boolean> {
     this.suspended.delete(doc.id);
     this.dirtyWhileSuspended.delete(doc.id);
+    this.errors.delete(doc.id);
     this.schedule(doc, reason, { immediate: true });
     await this.flush(doc.id);
-    return this.getStatus().status !== 'error';
+    return !this.errors.has(doc.id);
   }
 
   /** 等待队列排空；切换标签 / 关闭窗口 / 全部保存都用它 */
@@ -229,7 +255,10 @@ export class AutoSaveManager {
     this.checkpointTimer = setInterval(() => {
       if (!isRunning()) return;
       const doc = getDoc();
-      if (doc) this.schedule(doc, 'checkpoint', { immediate: true });
+      if (!doc) return;
+      // 上一份还在写：跳过这一拍，而不是继续往串行队列里追加
+      if (this.inFlight.has(doc.id)) return;
+      this.schedule(doc, 'checkpoint', { immediate: true });
     }, this.checkpointMs);
   }
 
@@ -240,16 +269,48 @@ export class AutoSaveManager {
     }
   }
 
-  /** 失败后重试 */
+  /** 失败后重试：清掉错误标记后重跑队列，只看结果 */
   async retry(): Promise<boolean> {
-    if (!this.pending.size) return true;
+    if (!this.pending.size) {
+      this.errors.clear();
+      this.lastError = '';
+      this.setState('saved');
+      return true;
+    }
+    this.errors.clear();
     this.lastError = '';
     await this.flush();
-    return this.status !== 'error';
+    return this.errors.size === 0;
+  }
+
+  /**
+   * 关闭标签后彻底遗忘一份文档：
+   * pending / 定时器 / revision 记录都要清掉，否则已关闭文档的旧快照仍会被写回磁盘。
+   */
+  forget(id: string): void {
+    this.clearTimer(id);
+    this.pending.delete(id);
+    this.revisions.delete(id);
+    this.writtenRevision.delete(id);
+    this.suspended.delete(id);
+    this.dirtyWhileSuspended.delete(id);
+    this.errors.delete(id);
+    this.inFlight.delete(id);
+    /**
+     * 关掉失败的那个标签后，错误状态必须跟着消失，
+     * 否则红点与「重试」按钮会一直挂在界面上，指向一份已经关闭的文档。
+     */
+    if (this.status === 'error' && this.errors.size === 0) {
+      this.lastError = '';
+      this.setState(this.pending.size ? 'dirty' : 'saved');
+    } else {
+      this.emit();
+    }
   }
 
   dispose(): void {
     for (const id of [...this.timers.keys()]) this.clearTimer(id);
     this.stopCheckpointLoop();
+    this.errors.clear();
   }
 }

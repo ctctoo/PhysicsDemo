@@ -33,17 +33,20 @@ const text = computed(() => {
 </script>
 
 <template>
-  <div class="save-status" :title="`实验文件：${fileLabel} · 最后保存 ${timeLabel}`">
+  <div class="save-status" :title="`实验文件：${fileLabel} · 最后保存 ${timeLabel}\n${text}`">
     <span :class="['state-dot', view.saveState]"></span>
-    <span :class="['state-text', { error: view.saveState === 'error' }]">{{ text }}</span>
-    <button v-if="view.saveState === 'error'" class="retry" @click="workspace.retrySave()">重试</button>
+    <!-- 文本被省略号截断时，title 里有完整原因，读屏也能读到整句 -->
+    <span :class="['state-text', { error: view.saveState === 'error' }]" role="status" aria-live="polite" :title="text">{{ text }}</span>
+    <button v-if="view.saveState === 'error'" class="retry" title="重新尝试写入这次失败的保存" @click="workspace.retrySave()">重试</button>
     <span class="sep"></span>
     <button
       :class="['auto', { on: view.autoSaveEnabled }]"
+      :aria-pressed="view.autoSaveEnabled"
       :title="view.autoSaveEnabled ? '点击暂停自动保存' : '点击开启自动保存'"
       @click="workspace.setAutoSave(!view.autoSaveEnabled)"
     >
-      {{ view.autoSaveEnabled ? '自动保存已开启' : '自动保存已暂停' }}
+      <span class="auto-full">{{ view.autoSaveEnabled ? '自动保存已开启' : '自动保存已暂停' }}</span>
+      <span class="auto-short">{{ view.autoSaveEnabled ? '自动' : '手动' }}</span>
     </button>
   </div>
 </template>
@@ -117,12 +120,23 @@ const text = computed(() => {
   background: var(--line-strong);
 }
 
+.auto-short {
+  display: none;
+}
+
+/*
+ * 窄屏只收起文字、不隐藏开关本身：
+ * 原来 1280px 以下直接 display:none，自动保存开关在笔记本上完全没有入口。
+ */
 @media (max-width: 1280px) {
   .state-text {
     max-width: 92px;
   }
-  .auto {
+  .auto-full {
     display: none;
+  }
+  .auto-short {
+    display: inline;
   }
 }
 </style>

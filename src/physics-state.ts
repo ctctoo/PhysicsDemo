@@ -34,7 +34,14 @@ export const vangle = (a: Vec2): number | null => {
   return deg;
 };
 
-export type ForceType = 'gravity' | 'normal' | 'friction' | 'tension' | 'spring' | 'external';
+export type ForceType =
+  | 'gravity'
+  | 'normal'
+  | 'friction'
+  | 'tension'
+  | 'spring'
+  | 'electric'
+  | 'external';
 
 export interface ForceMeta {
   symbol: string;
@@ -49,11 +56,20 @@ export const FORCE_META: Record<ForceType, ForceMeta> = {
   friction: { symbol: 'f', label: '摩擦力', color: '#7C3AED' },
   tension: { symbol: 'T', label: '绳 / 杆作用力', color: '#0F766E' },
   spring: { symbol: 'Fₛ', label: '弹簧弹力', color: '#B45309' },
+  electric: { symbol: 'F电', label: '电场力', color: '#0891B2' },
   external: { symbol: 'F', label: '外力', color: '#DB2777' },
 };
 
-/** 力的类型排序：受力列表按重力 → 支持力 → 摩擦 → 弹簧 → 张力 → 外力 */
-const FORCE_ORDER: ForceType[] = ['gravity', 'normal', 'friction', 'spring', 'tension', 'external'];
+/** 力的类型排序：受力列表按重力 → 支持力 → 摩擦 → 弹簧 → 张力 → 电磁力 → 外力 */
+const FORCE_ORDER: ForceType[] = [
+  'gravity',
+  'normal',
+  'friction',
+  'spring',
+  'tension',
+  'electric',
+  'external',
+];
 export const forceOrder = (t: ForceType): number => FORCE_ORDER.indexOf(t);
 
 export interface AppliedForce {

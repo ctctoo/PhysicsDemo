@@ -3,7 +3,13 @@
  * 完整文档一律交给 IndexedDB，绝不塞进 localStorage。
  */
 import type { WorkspaceSession as Session } from '../document/ExperimentDocument';
-import { readLocal, removeLocal, SESSION_KEY, writeLocal } from '../persistence/PersistenceAdapter';
+import {
+  AUTOSAVE_KEY,
+  readLocal,
+  removeLocal,
+  SESSION_KEY,
+  writeLocal,
+} from '../persistence/PersistenceAdapter';
 
 export function loadSession(): Session | null {
   const raw = readLocal(SESSION_KEY);
@@ -32,4 +38,13 @@ export function saveSession(session: Session): void {
 
 export function clearSession(): void {
   removeLocal(SESSION_KEY);
+}
+
+/** 自动保存偏好（默认开启；只有显式关过才持久化为 false） */
+export function loadAutoSave(): boolean {
+  return readLocal(AUTOSAVE_KEY) !== 'off';
+}
+
+export function persistAutoSave(enabled: boolean): void {
+  writeLocal(AUTOSAVE_KEY, enabled ? 'on' : 'off');
 }

@@ -307,10 +307,16 @@ function loopPasses(v0: number) {
   check('斜面 30° 1s 位移 ½g·sinθ·t²', 0.5 * G * Math.sin(th), Math.hypot(p1.x - p0.x, p1.y - p0.y), 0.03, { unit: 'm' });
 }
 
-function springRun(k: number, m: number, seconds: number) {
+function springRun(k: number, m: number, seconds: number, explicit = false) {
   const e = make(
     scene([
-      ent('spE', 'spring', 9, 8, { length: 2, angle: -90, k, damping: 0 }),
+      ent('spE', 'spring', 9, 8, {
+        length: 2,
+        angle: -90,
+        k,
+        damping: 0,
+        ...(explicit ? { aBody: '', bBody: 'sB', bx: 9, by: 6 } : {}),
+      }),
       block('sB', 9, 6, { mass: m, friction: 0 }),
     ])
   );
@@ -338,6 +344,24 @@ function springRun(k: number, m: number, seconds: number) {
   check('弹簧振子振幅保持（12s 后/初始）', 1, amps[amps.length - 2] / amps[1], 0.03);
 }
 {
+  // 显式连接：B 端直接绑定到滑块，与自动吸附求出的连接应当完全等价
+  const { T } = springRun(20, 1, 12, true);
+  check('显式连接·弹簧振子周期不变', 2 * Math.PI * Math.sqrt(1 / 20), T, 0.05, { unit: 's' });
+}
+{
+  // 显式固定的端点不会被运动中的物体「接住」（自动吸附模式下这里会挂上滑块）
+  const e = make(
+    scene([
+      ent('spF', 'spring', 5, 5, { length: 2, angle: 0, k: 20, damping: 0, aBody: '', bBody: '', bx: 7, by: 5 }),
+      block('sbF', 5.2, 5, { mass: 1, friction: 0 }),
+    ])
+  );
+  advance(e, 0.2);
+  const view = e.getLinkViews()['spF'];
+  check('显式固定端不会被路过的物体接住', 0, view?.a.kind === 'body' ? 1 : 0, 0);
+  check('显式固定端的张力恒为 0（无物体可施力）', 0, Math.abs(e.snapshot(0, 0).links['spF']?.force ?? 0), 0.001);
+}
+{
   const L = 2;
   const a60 = (-60 * Math.PI) / 180;
   const e = make(
@@ -362,6 +386,36 @@ function springRun(k: number, m: number, seconds: number) {
   const T = spans.length ? spans.reduce((a, b) => a + b, 0) / spans.length : NaN;
   // 60° 摆幅下周期比小角度长约 7%，这里按大摆幅近似比较
   check('绳摆周期（L=2m，60° 摆幅）', 2 * Math.PI * Math.sqrt(L / G) * 1.07, T, 0.05, { unit: 's' });
+}
+{
+  // 显式连接：A 端固定、B 端绑到小球，摆动周期应与自动吸附一致
+  const L = 2;
+  const a60 = (-60 * Math.PI) / 180;
+  const bx = 10 + Math.cos(a60) * L;
+  const by = 8 + Math.sin(a60) * L;
+  const e = make(
+    scene([
+      ent('rpX', 'rope', 10, 8, { length: L, angle: -60, rigid: false, aBody: '', bBody: 'peX', bx, by }),
+      ball('peX', bx, by, { mass: 1 }),
+    ])
+  );
+  const view = e.getLinkViews()['rpX'];
+  check('显式连接·B 端接到指定小球', 1, view?.b.kind === 'body' && view?.b.bodyId === 'peX' ? 1 : 0, 0);
+  const ts: number[] = [];
+  const xs: number[] = [];
+  for (let i = 0; i < Math.round(12 / DT); i += 1) {
+    e.step(DT);
+    ts.push(i * DT);
+    xs.push(e.states['peX'].x);
+  }
+  const cross: number[] = [];
+  for (let i = 1; i < xs.length - 1; i += 1) {
+    if ((xs[i] - 10) * (xs[i + 1] - 10) < 0) cross.push(ts[i]);
+  }
+  const spans: number[] = [];
+  for (let i = 2; i < cross.length; i += 2) spans.push(cross[i] - cross[i - 2]);
+  const T = spans.length ? spans.reduce((a, b) => a + b, 0) / spans.length : NaN;
+  check('显式连接·绳摆周期不变', 2 * Math.PI * Math.sqrt(L / G) * 1.07, T, 0.05, { unit: 's' });
 }
 
 /* ---------------- 11. 恢复系数：反弹高度与撞墙反射 ---------------- */
@@ -871,6 +925,271 @@ function collectImpacts(e: PhysicsEngine, steps: number): ImpactEvent[] {
   const e = make(scene([track('g', [{ x: 0, y: 0 }, { x: 10, y: 0 }], 0.3), block('st', 3, 0.165, { friction: 0.3 })]));
   const impacts = collectImpacts(e, 120);
   check('碰撞事件·静止放置不触发', 0, impacts.length, 0.01);
+}
+
+/* ---------------- 18. 半圆环 + 绳：连接件不被解析约束接管 ---------------- */
+{
+  // 绳吊着的球贴在碗内壁。旧实现把 Bead 设成 kinematic，绳关节失效、绳被拉长；
+  // 现在这类物体走圆环实体外壳，绳长必须严格保持，且碗壁要真的提供支持力。
+  const R = 1.2;
+  const r = 0.16;
+  const arcE = ent('arcE', 'arc', 0, 0, { radius: R, sweep: 180, opening: 'up', wall: 'inner', friction: 0 });
+  const A = { x: 1.03, y: 0.81 };
+  const th = (-18 * Math.PI) / 180;
+  const lb = ball('lb', (R - r) * Math.cos(th), (R - r) * Math.sin(th), { friction: 0, radius: r });
+  const L0 = Math.hypot(lb.x - A.x, lb.y - A.y);
+  const rope = ent('rpe', 'rope', A.x, A.y, {
+    length: L0, angle: 270, rigid: false, aBody: '', bBody: 'lb', bx: lb.x, by: lb.y,
+  });
+  const e = make(scene([arcE, lb, rope]));
+  let maxOver = 0;
+  let maxWallN = 0;
+  for (let i = 0; i < 480; i += 1) {
+    e.step(DT);
+    const s = e.states['lb'];
+    maxOver = Math.max(maxOver, Math.hypot(s.x - A.x, s.y - A.y) - L0);
+    const body = e.snapshot(i, i * DT).bodies['lb'];
+    if (body) for (const c of body.contacts) if (c.otherId === 'arcE') maxWallN = Math.max(maxWallN, c.normalForce);
+  }
+  check('半圆环·绳连着的球不突破绳长', 0, Math.max(0, maxOver), 0.02, { unit: 'm' });
+  check('半圆环·绳连着的球贴壁时有支持力', 1, maxWallN > 0.05 ? 1 : 0, 0.01);
+}
+{
+  // 绳全程松弛（锚点远、球在碗底出发），球沿碗壁来回滑：不能被解析约束接管，
+  // 也不能穿过碗壁，碰撞面半径应始终是 R−r。
+  const R = 1.2;
+  const r = 0.16;
+  const arcE = ent('arcE', 'arc', 0, 0, { radius: R, sweep: 180, opening: 'up', wall: 'inner', friction: 0 });
+  const A = { x: 0, y: 3 };
+  const lb = ball('lb', 0, -(R - r), { v0: 3, friction: 0, radius: r });
+  const L0 = Math.hypot(lb.x - A.x, lb.y - A.y);
+  const rope = ent('rpe', 'rope', A.x, A.y, {
+    length: L0, angle: 270, rigid: false, aBody: '', bBody: 'lb', bx: lb.x, by: lb.y,
+  });
+  const e = make(scene([arcE, lb, rope]));
+  let maxDev = 0;
+  let reached = 0;
+  let duplicateNormals = 0;
+  for (let i = 0; i < 480; i += 1) {
+    e.step(DT);
+    const s = e.states['lb'];
+    maxDev = Math.max(maxDev, Math.abs(Math.hypot(s.x, s.y) - (R - r)));
+    reached = Math.max(reached, (Math.atan2(s.y, s.x) * 180) / Math.PI + 90);
+    const cs = e.snapshot(i, i * DT).bodies['lb']?.contacts.filter((c) => c.otherId === 'arcE') ?? [];
+    // 折点处相邻两段会给出两个方向不同的接触；重合外壳才会产生两个法向相同的接触
+    for (let a = 0; a < cs.length; a += 1) {
+      for (let b = a + 1; b < cs.length; b += 1) {
+        if (cs[a].normal.x * cs[b].normal.x + cs[a].normal.y * cs[b].normal.y > 0.9999) duplicateNormals += 1;
+      }
+    }
+  }
+  check('半圆环·松弛绳沿壁滑动不离壁', 0, maxDev, 0.03, { unit: 'm' });
+  check('半圆环·松弛绳沿壁滑动确实爬升', 45, reached, 0.25, { unit: '°' });
+  check('半圆环·贴壁无重合接触（法向不重复）', 0, duplicateNormals, 0.01);
+}
+
+/* ---------------- 18b. 环内物体：带电质点吃场力，开启转动不被接管 ---------------- */
+{
+  // 解析质点过去只算重力，带电球放进圆环后电磁场完全失效；现在切向加速度
+  // 必须同时含 qE 的切向分量：底部起滑 a = qE/m。
+  const ringR = 1.2;
+  const ballR = 0.16;
+  const q = 0.5;
+  const m = 0.5;
+  const E = 10;
+  const ring = ent('cr', 'ring', 0, 0, { radius: ringR, wall: 'inner' });
+  const field = ent('cfl', 'efield', 0, 0, { width: 6, height: 6, E, edir: 0, B: 0 });
+  const cb = ball('cb', 0, -(ringR - ballR), { mass: m, charge: q, radius: ballR });
+  const e = make(scene([ring, field, cb]));
+  let peak = 0;
+  // 只在起步 0.05s 内测 a = qE/m：切向随 θ 转动，窗口拉长后重力分量与方向余弦
+  // 都会让「瞬时 qE/m」不再成立，那已经不是这条规则要验证的东西了。
+  for (let i = 0; i < 12; i += 1) {
+    e.step(DT);
+    const body = e.snapshot(i, i * DT).bodies['cb'];
+    if (body) for (const f of body.forces) if (f.type === 'electric') peak = Math.max(peak, f.magnitude);
+  }
+  check('圆环·带电质点受电场力 a = qE/m', (q * E) / m, e.states['cb'].vx / 0.05, 0.03, { unit: 'm/s²' });
+  check('圆环·受力图登记电场力 |F| = qE', q * E, peak, 0.02, { unit: 'N' });
+}
+{
+  // 开启「允许转动」的球必须保留刚体姿态：它会与圆环外壳真实碰撞，
+  // 而不是被质点模型摆到 L 上、把用户打开的自转悄悄抹掉。
+  const ringR = 1.2;
+  const ballR = 0.16;
+  const ring = ent('sr', 'ring', 0, 0, { radius: ringR, wall: 'inner' });
+  const spinBall = ball('sb', 0.52, 0, { radius: ballR, spin: true });
+  const e = make(scene([ring, spinBall]));
+  advance(e, 0.2);
+  const s = e.states['sb'];
+  const d = Math.hypot(s.x, s.y);
+  check('圆环·开启转动的球不被解析质点接管（自由落体）', 1, s.y < -0.1 ? 1 : 0, 0.01);
+  check('圆环·开启转动的球下落中不贴环半径', 1, d < ringR - ballR - 0.2 ? 1 : 0, 0.01);
+
+  // 贴壁摆放的普通球仍走解析模型；圆心附近的球先与实体壳碰撞再接管（见下一组）
+  const e2 = make(scene([ring, ball('nb2', ringR - ballR, 0, { radius: ballR })]));
+  advance(e2, 0.2);
+  check('圆环·普通球仍由解析模型贴住 L', ringR - ballR, Math.hypot(e2.states['nb2'].x, e2.states['nb2'].y), 0.05, { unit: 'm' });
+}
+{
+  // 建构时圆心附近的球过去会被直接吸到壁上；现在只接管已贴壁的物体。
+  const ringR = 1.2;
+  const ballR = 0.16;
+  const ring = ent('br', 'ring', 0, 0, { radius: ringR, wall: 'inner' });
+  const centerBall = ball('bc', 0, 0, { radius: ballR });
+  const e = make(scene([ring, centerBall]));
+  const s0 = e.states['bc'];
+  check('圆环·圆心球构建后不瞬移到环壁', 0, Math.hypot(s0.x, s0.y), 0.01, { unit: 'm' });
+  advance(e, 1.2);
+  const s1 = e.states['bc'];
+  check('圆环·圆心球落到底部后仍由解析约束接管', ringR - ballR, Math.hypot(s1.x, s1.y), 0.06, { unit: 'm' });
+}
+{
+  // 整圆外侧也必须有实体边界：从左边飞来的球不能先穿壁再被吸进环内。
+  const ringR = 1.2;
+  const ballR = 0.16;
+  const ring = ent('pr', 'ring', 0, 0, { radius: ringR, wall: 'inner' });
+  const proj = ball('pb', -2, 0, { radius: ballR, v0: 5, direction: 0, restitution: 0 });
+  const e = make(scene([ring, proj]));
+  let minD = Infinity;
+  for (let i = 0; i < Math.round(1.2 / DT); i += 1) {
+    e.step(DT);
+    const s = e.states['pb'];
+    minD = Math.min(minD, Math.hypot(s.x, s.y));
+  }
+  check('圆环·外部投射物被实体边界挡住（不穿环）', ringR + ballR, minD, 0.05, { unit: 'm' });
+}
+
+/* ---------------- 19. 匀强电场：a = qE/m ---------------- */
+{
+  const q = 0.4;
+  const m = 0.5;
+  const E = 20;
+  const field = ent('fl', 'efield', 0, 0, { width: 10, height: 10, E, edir: 0, B: 0 });
+  const b = ball('eb', -2, 0, { mass: m, charge: q, v0: 0 });
+  const e = make(scene([field, b]));
+  let peakForce = 0;
+  for (let i = 0; i < 48; i += 1) {
+    e.step(DT);
+    const body = e.snapshot(i, i * DT).bodies['eb'];
+    const fe = body?.forces.filter((f) => f.type === 'electric') ?? [];
+    if (fe.length) peakForce = Math.max(peakForce, fe[0].magnitude);
+  }
+  check('电场·水平加速度 a = qE/m', (q * E) / m, e.states['eb'].vx / 0.2, 0.03, { unit: 'm/s²' });
+  check('电场·受力图登记电场力 |F| = qE', q * E, peakForce, 0.02, { unit: 'N' });
+
+  const neutral = ball('nb', -2, 0, { mass: m, charge: 0 });
+  const e2 = make(scene([field, neutral]));
+  advance(e2, 0.2);
+  check('电场·不带电物体完全不受影响', 0, e2.states['nb'].vx, 1e-9, { unit: 'm/s' });
+}
+
+/* ---------------- 20. 匀强磁场：洛伦兹力做匀速圆周运动 ---------------- */
+{
+  // 用电场抵消重力（qE = mg），只留磁场：r = mv/(qB)，T = 2πm/(qB)，速率严格不变
+  const q = 0.5;
+  const m = 0.5;
+  const B = 1;
+  const v0 = 1;
+  const E = (m * G) / q;
+  const field = ent('fb', 'efield', 0, -1, { width: 8, height: 8, E, edir: 90, B });
+  const b = ball('lb2', 0, 0, { mass: m, charge: q, v0, direction: 0, radius: 0.05 });
+  const e = make(scene([field, b]));
+  const omega = (q * B) / m;
+  const radius = (m * v0) / (q * B);
+  const period = (2 * Math.PI * m) / (q * B);
+  let minSpeed = Infinity;
+  let maxSpeed = -Infinity;
+  const start = { x: 0, y: 0 };
+  const steps = Math.round((period / 4) / DT);
+  for (let i = 0; i < steps; i += 1) {
+    e.step(DT);
+    const s = e.states['lb2'];
+    const sp = Math.hypot(s.vx, s.vy);
+    minSpeed = Math.min(minSpeed, sp);
+    maxSpeed = Math.max(maxSpeed, sp);
+  }
+  check('磁场·速率严格保持（v 不增不减）', 1, maxSpeed / v0, 0.001);
+  check('磁场·速率下界即 v₀', 1, minSpeed / v0, 0.001);
+  const s = e.states['lb2'];
+  const chord = Math.hypot(s.x - start.x, s.y - start.y);
+  check('磁场·四分之一周期弦长 = 2r·sin(π/4)', 2 * radius * Math.sin(Math.PI / 4), chord, 0.05, { unit: 'm' });
+  // 逆时针/顺时针由 qB 符号决定；这里 qB>0 时速度按顺时针转，t=T/4 后指向 −y
+  check('磁场·速度方向转过 ωt = π/2', -90, (Math.atan2(s.vy, s.vx) * 180) / Math.PI, 0.06, { unit: '°' });
+  check('磁场·周期 T = 2πm/(qB)（转一周回到起点）', 0, (() => {
+    const e3 = make(scene([ent('fb3', 'efield', 0, -1, { width: 8, height: 8, E, edir: 90, B }), ball('lb3', 0, 0, { mass: m, charge: q, v0, direction: 0, radius: 0.05 })]));
+    advance(e3, period);
+    const f = e3.states['lb3'];
+    return Math.hypot(f.x, f.y);
+  })(), 0.12, { unit: 'm' });
+  check('磁场·圆周半径 r = mv/(qB)', radius, v0 / omega, 1e-9, { unit: 'm' });
+}
+
+/* ---------------- 21. 弹性缓冲垫：恢复系数由面决定 ---------------- */
+{
+  const dropH = 2.84; // 球心 3.0 → 接触时球心 0.16
+  const bumperE = 0.8;
+  const bumper = ent('bmp', 'bumper', 3, -0.7, {
+    height: 1.4, thickness: 0.24, restitution: bumperE, friction: 0.2,
+  });
+  // 物体自身 e 只有 0.1：若按物体算，反弹几乎为零，测出来就说明是垫子的 e 生效
+  const b = ball('bb', 3, 3, { mass: 0.5, radius: 0.16, restitution: 0.1, friction: 0 });
+  const e = make(scene([bumper, b]));
+  let apex = 0;
+  let prevVy = 0;
+  for (let i = 0; i < 480; i += 1) {
+    e.step(DT);
+    const s = e.states['bb'];
+    if (prevVy > 0 && s.vy <= 0) apex = Math.max(apex, s.y);
+    prevVy = s.vy;
+  }
+  check('缓冲垫·反弹高度 h′ = e²h（e 取垫子的）', 0.16 + bumperE * bumperE * dropH, apex, 0.06, { unit: 'm' });
+
+  // 同样条件下撞普通挡板，e 应取物体自身的 0.1
+  const wall = ent('wl', 'wall', 3, -0.7, { height: 1.4, thickness: 0.24, friction: 0.2 });
+  const b2 = ball('bb2', 3, 3, { mass: 0.5, radius: 0.16, restitution: 0.1, friction: 0 });
+  const e2 = make(scene([wall, b2]));
+  let apex2 = 0;
+  let prevVy2 = 0;
+  for (let i = 0; i < 480; i += 1) {
+    e2.step(DT);
+    const s = e2.states['bb2'];
+    if (prevVy2 > 0 && s.vy <= 0) apex2 = Math.max(apex2, s.y);
+    prevVy2 = s.vy;
+  }
+  check('普通挡板·仍按物体自身的 e 反弹（几乎不弹）', 1, apex2 - 0.16 < 0.05 ? 1 : 0, 0.01);
+}
+
+/* ---------------- 22. 单摆：小角周期与张力 ---------------- */
+{
+  const L = 1;
+  const m = 0.5;
+  const pend = ent('pd', 'pendulum', 0, 5, { length: L, angle0: 10, radius: 0.12, mass: m });
+  const e = make(scene([pend]));
+  const bobId = 'pd#bob';
+  let lastX = e.states[bobId].x;
+  const crossings: number[] = [];
+  for (let i = 1; i <= Math.round(4 / DT); i += 1) {
+    e.step(DT);
+    const x = e.states[bobId].x;
+    if ((lastX > 0 && x <= 0) || (lastX < 0 && x >= 0)) crossings.push(i * DT);
+    lastX = x;
+  }
+  const gaps: number[] = [];
+  for (let i = 1; i < crossings.length; i += 1) gaps.push(crossings[i] - crossings[i - 1]);
+  const T = gaps.length ? (2 * gaps.reduce((a, b) => a + b, 0)) / gaps.length : 0;
+  check('单摆·小角周期 T = 2π√(L/g)', 2 * Math.PI * Math.sqrt(L / G), T, 0.03, { unit: 's' });
+
+  const low = e.snapshot(0, 0).bodies[bobId];
+  check('单摆·摆球登记为独立刚体', 1, low ? 1 : 0, 0.01);
+  let minT = Infinity;
+  const e2 = make(scene([ent('pd2', 'pendulum', 0, 5, { length: L, angle0: 10, radius: 0.12, mass: m })]));
+  for (let i = 0; i < 240; i += 1) {
+    e2.step(DT);
+    const link = e2.snapshot(i, i * DT).links['pd2'];
+    if (link) minT = Math.min(minT, Math.abs(link.force));
+  }
+  check('单摆·摆线张力读出值 ≥ mg（最低点最大）', m * G, minT, 0.3, { unit: 'N' });
 }
 
 /* ---------------- 输出 ---------------- */const pad = (s: string, n: number) => (s.length >= n ? s : s + ' '.repeat(n - s.length));

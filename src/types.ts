@@ -11,6 +11,8 @@ export type EntityType =
   | 'arc'
   | 'valley'
   | 'rough'
+  | 'parabola'
+  | 'stairs'
   | 'block'
   | 'ball'
   | 'wall'
@@ -18,7 +20,10 @@ export type EntityType =
   | 'incline'
   | 'spring'
   | 'rope'
-  | 'belt';
+  | 'belt'
+  | 'bumper'
+  | 'pendulum'
+  | 'efield';
 
 export interface Entity {
   id: string;

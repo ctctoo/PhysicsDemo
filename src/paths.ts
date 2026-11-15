@@ -1,6 +1,6 @@
 import type { Entity, Scene, Vec2Model } from './types';
 import { inclineEnds, num } from './scene';
-import { BLUEPRINT_BY_TYPE } from './extra-components';
+import { BLUEPRINT_BY_TYPE, isSurfaceBlueprint } from './extra-components';
 
 /** 端点坐标量化精度（米） */
 const KEY_EPS = 1e-3;
@@ -81,7 +81,7 @@ function collectPieces(scene: Scene): Piece[] {
     } else if (e.type === 'belt') {
       const len = num(e, 'length', 4);
       out.push({ id: e.id, points: [{ x: e.x, y: e.y }, { x: e.x + len, y: e.y }], friction: 0 });
-    } else if (e.type === 'valley' || e.type === 'rough') {
+    } else if (isSurfaceBlueprint(e.type)) {
       // 蓝图型表面组件：几何点列直接并入统一路径，自动享受 T 型切分、圆角与分段摩擦
       const bp = BLUEPRINT_BY_TYPE[e.type];
       out.push({ id: e.id, points: bp.geometry(e.params, e.x, e.y), friction: num(e, 'friction', 0) });

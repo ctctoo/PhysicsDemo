@@ -1,68 +1,53 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import { addEntity } from '../store';
-import { BLUEPRINT_BY_TYPE } from '../extra-components';
-import type { EntityType } from '../types';
+import { workspace } from '../workspace/WorkspaceManager';
+import { CATEGORIES, itemsOf, type CatalogItem, type ComponentCategory } from '../component-catalog';
 
-const blueprintIcon = (t: EntityType): string => BLUEPRINT_BY_TYPE[t]?.icon ?? '';
+/** 折叠状态放在会话内即可：组件库是"常用工具抽屉"，不需要写进文档 */
+const collapsed = ref<Set<ComponentCategory>>(new Set());
 
-const items: { type: EntityType; label: string; desc: string }[] = [
-  { type: 'track', label: '轨道', desc: '折线/斜面导轨' },
-  { type: 'incline', label: '斜面', desc: '可调倾角' },
-  { type: 'ground', label: '地面', desc: '水平支撑面' },
-  { type: 'belt', label: '传送带', desc: '可设带速' },
-  { type: 'ring', label: '圆环', desc: '竖直圆轨道' },
-  { type: 'arc', label: '半圆环', desc: '碗形谷/拱桥' },
-  { type: 'valley', label: 'V 形谷', desc: '双斜面往返' },
-  { type: 'rough', label: '粗糙段', desc: '局部摩擦做功' },
-  { type: 'block', label: '滑块', desc: '可碰撞刚体' },
-  { type: 'ball', label: '小球', desc: '圆形刚体' },
-  { type: 'wall', label: '挡板', desc: '实心障碍物' },
-  { type: 'spring', label: '弹簧', desc: '两端自动连接' },
-  { type: 'rope', label: '绳', desc: '只能拉不可伸' },
-];
+function toggle(key: ComponentCategory): void {
+  const next = new Set(collapsed.value);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
+  collapsed.value = next;
+}
+
+/**
+ * 添加后必须给一句反馈：新组件会落在自动挑选的空位上，
+ * 未必就在用户当时盯着的位置，没有提示会被误判成「点了没反应」。
+ */
+function add(item: CatalogItem): void {
+  addEntity(item.type);
+  workspace.view.notice = `已添加「${item.label}」，可在右侧属性面板调整参数`;
+}
 </script>
 
 <template>
   <aside class="panel palette">
     <div class="panel-title">组件库</div>
-    <div class="list">
-      <button v-for="item in items" :key="item.type" class="card" @click="addEntity(item.type)">
-        <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true">
-          <template v-if="item.type === 'track'">
-            <path d="M4 22 L14 12 L26 12" fill="none" stroke="#5F5E5A" stroke-width="2" stroke-linecap="round" />
-          </template>
-          <template v-else-if="item.type === 'incline'">
-            <path d="M4 8 L22 22 L4 22 Z" fill="#F5F3EC" stroke="#5F5E5A" stroke-width="1.6" stroke-linejoin="round" />
-          </template>
-          <template v-else-if="item.type === 'ground'">
-            <path d="M3 20 H27" stroke="#5F5E5A" stroke-width="2" stroke-linecap="round" />
-            <path d="M7 20 l-4 6 M13 20 l-4 6 M19 20 l-4 6 M25 20 l-4 6" stroke="#C9C6BC" stroke-width="1" />
-          </template>
-          <template v-else-if="item.type === 'ring'">
-            <circle cx="15" cy="15" r="9" fill="none" stroke="#5F5E5A" stroke-width="2" />
-          </template>
-          <template v-else-if="item.type === 'block'">
-            <rect x="7" y="11" width="16" height="10" rx="1" fill="#E6F1FB" stroke="#378ADD" stroke-width="1.6" />
-          </template>
-          <template v-else-if="item.type === 'wall'">
-            <rect x="12" y="6" width="6" height="18" rx="1" fill="#EDEAE1" stroke="#8A877E" stroke-width="1.6" />
-          </template>
-          <template v-else-if="item.type === 'spring'">
-            <path d="M3 15 L7 15 L9 9 L13 21 L17 9 L21 21 L23 15 L27 15" fill="none" stroke="#B45309" stroke-width="1.8" stroke-linejoin="round" />
-          </template>
-          <template v-else-if="item.type === 'rope'">
-            <path d="M3 10 Q15 20 27 10" fill="none" stroke="#8A877E" stroke-width="1.8" stroke-dasharray="4 3" />
-          </template>
-          <template v-else-if="blueprintIcon(item.type)">
-            <path :d="blueprintIcon(item.type)" fill="none" stroke="#5F5E5A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-          </template>
-          <template v-else>
-            <circle cx="15" cy="15" r="6" fill="#E1F5EE" stroke="#1D9E75" stroke-width="1.6" />
-          </template>
-        </svg>
-        <span class="label">{{ item.label }}</span>
-        <span class="desc">{{ item.desc }}</span>
-      </button>
+    <div class="groups">
+      <section v-for="cat in CATEGORIES" :key="cat.key" class="group">
+        <button class="group-head" :title="cat.desc" @click="toggle(cat.key)">
+          <span class="caret" :class="{ off: collapsed.has(cat.key) }">▾</span>
+          <span class="group-label">{{ cat.label }}</span>
+          <span class="group-count">{{ itemsOf(cat.key).length }}</span>
+        </button>
+        <div v-show="!collapsed.has(cat.key)" class="list">
+          <button
+            v-for="item in itemsOf(cat.key)"
+            :key="item.type"
+            class="card"
+            :title="`添加${item.label}：${item.desc}`"
+            @click="add(item)"
+          >
+            <svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true" v-html="item.icon" />
+            <span class="label">{{ item.label }}<i v-if="item.isNew" class="new">新</i></span>
+            <span class="desc">{{ item.desc }}</span>
+          </button>
+        </div>
+      </section>
     </div>
     <div class="hint">点击组件加入画布<br />在画布中拖动可移动位置</div>
   </aside>
@@ -75,19 +60,68 @@ const items: { type: EntityType; label: string; desc: string }[] = [
   overflow-y: auto;
 }
 
-.list {
-  padding: 0 10px;
+.groups {
+  padding: 0 10px 8px;
   display: grid;
-  gap: 8px;
+  gap: 10px;
+}
+
+.group {
+  display: grid;
+  gap: 6px;
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+  color: var(--text-3);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-align: left;
+}
+
+.group-head:hover .group-label {
+  color: var(--accent);
+}
+
+.caret {
+  font-size: 9px;
+  transition: transform 0.12s;
+}
+
+.caret.off {
+  transform: rotate(-90deg);
+}
+
+.group-label {
+  flex: 1;
+}
+
+.group-count {
+  font-size: 10px;
+  color: var(--text-3);
+  opacity: 0.8;
+}
+
+.list {
+  display: grid;
+  gap: 6px;
 }
 
 .card {
+  position: relative;
   display: grid;
   grid-template-columns: 30px 1fr;
   grid-template-rows: auto auto;
   gap: 0 8px;
   align-items: center;
-  padding: 8px 10px;
+  padding: 6px 9px;
   background: var(--panel);
   border: 0.5px solid var(--line);
   border-radius: var(--radius);
@@ -107,12 +141,38 @@ const items: { type: EntityType; label: string; desc: string }[] = [
 }
 
 .label {
+  display: block;
   font-size: 12px;
   color: var(--text);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 「新」角标绝对定位：窄面板下不再把标题挤成两行 */
+.new {
+  position: absolute;
+  top: 4px;
+  right: 2px;
+  font-style: normal;
+  font-size: 9px;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 3px;
+  color: #fff;
+  background: #1d9e75;
 }
 
 .desc {
   font-size: 11px;
   color: var(--text-3);
+}
+
+.hint {
+  padding: 4px 12px 12px;
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.6;
 }
 </style>
