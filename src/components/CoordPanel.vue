@@ -16,6 +16,17 @@ const cs = computed(() => selectedCoordinateSystem());
 const testWorld = ref({ x: 1, y: 1 });
 const testLocal = ref({ x: 1, y: 1 });
 
+/** 能被「随物体运动」跟随的物体：有独立刚体的那几类（单摆的摆球由组件内部生成，不在此列） */
+const FOLLOWABLE = new Set(['block', 'ball', 'wedge']);
+const bodies = computed(() =>
+  state.scene.entities.filter((e) => FOLLOWABLE.has(e.type)).map((e) => ({ id: e.id, name: e.name }))
+);
+
+function setAttachedBody(ev: Event): void {
+  const id = (ev.target as HTMLSelectElement).value;
+  patchCoordinateSystem({ attachedBodyId: id || undefined });
+}
+
 /** 输入框清空时会短暂出现 NaN，避免把 NaN 渲染到读数里 */
 const safePoint = (p: { x: number; y: number }) => ({
   x: Number.isFinite(p.x) ? p.x : 0,
@@ -118,9 +129,23 @@ const fmt = (v: number) => v.toFixed(3);
       <select :value="cs.type" aria-label="坐标系类型" @change="setType">
         <option value="global">全局直角坐标系</option>
         <option value="rotated">自定义旋转坐标系</option>
-        <option value="attached">随物体运动（预留，暂不生效）</option>
+        <option value="attached">随物体运动</option>
       </select>
     </div>
+    <template v-if="cs.type === 'attached'">
+      <div class="row">
+        <label>跟随物体</label>
+        <select :value="cs.attachedBodyId ?? ''" aria-label="跟随物体" @change="setAttachedBody">
+          <option value="">（未选择）</option>
+          <option v-for="b in bodies" :key="b.id" :value="b.id">{{ b.name }}</option>
+        </select>
+      </div>
+      <div class="note">
+        原点跟随所选物体；X 轴沿「物体相对旋转中心」的径向、Y 轴自动沿切向 —— 适合圆周运动。<br />
+        旋转中心取下方填写的原点位置（切回全局坐标系时也用它）。
+        <template v-if="!bodies.length">当前场景还没有可跟随的物体。</template>
+      </div>
+    </template>
 
     <div class="group">原点位置（世界坐标，m）</div>
     <div class="row two">

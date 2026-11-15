@@ -11,10 +11,12 @@ import { isHandled, isInteractiveTarget, isTypingTarget } from './keyboard';
 import { startLoop } from './loop';
 import { workspace } from './workspace/WorkspaceManager';
 import {
+  bumpRender,
   cancelCoordDraft,
   copySelected,
   deleteSelectedVertex,
   fixedStep,
+  groupSelected,
   nudgeSelected,
   pasteClipboard,
   pause,
@@ -23,12 +25,15 @@ import {
   removeSelected,
   reset,
   seekToTime,
+  select,
+  selectMany,
   selectCoord,
   state,
   stepOnce,
   tick,
   toggleAnalysis,
   undo,
+  ungroupSelected,
 } from './store';
 
 let stopLoop: (() => void) | null = null;
@@ -107,6 +112,17 @@ function onKey(ev: KeyboardEvent) {
     pasteClipboard();
     return;
   }
+  if (mod && key === 'a') {
+    ev.preventDefault();
+    selectMany(state.scene.entities.map((e) => e.id));
+    return;
+  }
+  if (mod && key === 'g') {
+    ev.preventDefault();
+    if (ev.shiftKey) ungroupSelected();
+    else groupSelected();
+    return;
+  }
 
   if (ev.code === 'Space') {
     // 焦点在按钮/滑杆上时，空格是它们的原生激活键，不能拿来播放
@@ -119,6 +135,14 @@ function onKey(ev: KeyboardEvent) {
   if (key === 'f') {
     ev.preventDefault();
     toggleAnalysis();
+    return;
+  }
+  if (key === 'm') {
+    // 标尺 / 量角器：纯画布叠加，不写文档、不影响物理
+    ev.preventDefault();
+    state.measureTool = !state.measureTool;
+    state.measure = null;
+    bumpRender();
     return;
   }
   if (ev.key === '.') {
@@ -138,10 +162,17 @@ function onKey(ev: KeyboardEvent) {
     return;
   }
   if (ev.key === 'Escape') {
+    if (state.measureTool || state.measure) {
+      state.measureTool = false;
+      state.measure = null;
+      bumpRender();
+      return;
+    }
     if (state.coordDraft || state.coordTool) cancelCoordDraft();
     else if (state.selectedCoordId) selectCoord(null);
     else if (state.selectedVertex !== null) state.selectedVertex = null;
-    else state.selectedId = null;
+    else if (state.selectedId) select(null);
+    else state.selectedIds = [];
     return;
   }
   if (ev.key.startsWith('Arrow')) {

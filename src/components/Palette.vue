@@ -1,11 +1,23 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { addEntity } from '../store';
 import { workspace } from '../workspace/WorkspaceManager';
 import { CATEGORIES, itemsOf, type CatalogItem, type ComponentCategory } from '../component-catalog';
 
 /** 折叠状态放在会话内即可：组件库是"常用工具抽屉"，不需要写进文档 */
 const collapsed = ref<Set<ComponentCategory>>(new Set());
+const search = ref('');
+
+/** 按名称、说明或类型名过滤；搜索时所有分组临时展开，避免"明明有却找不到" */
+function items(cat: ComponentCategory): CatalogItem[] {
+  const list = itemsOf(cat);
+  const q = search.value.trim().toLowerCase();
+  if (!q) return list;
+  return list.filter(
+    (i) => i.label.toLowerCase().includes(q) || i.desc.toLowerCase().includes(q) || i.type.includes(q)
+  );
+}
+const searching = computed(() => search.value.trim().length > 0);
 
 function toggle(key: ComponentCategory): void {
   const next = new Set(collapsed.value);
@@ -27,16 +39,20 @@ function add(item: CatalogItem): void {
 <template>
   <aside class="panel palette">
     <div class="panel-title">组件库</div>
+    <div class="palette-search">
+      <input v-model="search" type="search" placeholder="搜索组件…" aria-label="搜索组件" spellcheck="false" />
+      <button v-if="searching" class="clear" title="清空搜索" @click="search = ''">×</button>
+    </div>
     <div class="groups">
-      <section v-for="cat in CATEGORIES" :key="cat.key" class="group">
+      <section v-for="cat in CATEGORIES" :key="cat.key" class="group" v-show="!searching || items(cat.key).length">
         <button class="group-head" :title="cat.desc" @click="toggle(cat.key)">
-          <span class="caret" :class="{ off: collapsed.has(cat.key) }">▾</span>
+          <span class="caret" :class="{ off: collapsed.has(cat.key) && !searching }">▾</span>
           <span class="group-label">{{ cat.label }}</span>
-          <span class="group-count">{{ itemsOf(cat.key).length }}</span>
+          <span class="group-count">{{ items(cat.key).length }}</span>
         </button>
-        <div v-show="!collapsed.has(cat.key)" class="list">
+        <div v-show="!collapsed.has(cat.key) || searching" class="list">
           <button
-            v-for="item in itemsOf(cat.key)"
+            v-for="item in items(cat.key)"
             :key="item.type"
             class="card"
             :title="`添加${item.label}：${item.desc}`"
@@ -58,6 +74,34 @@ function add(item: CatalogItem): void {
   border-right: 0.5px solid var(--line);
   background: var(--panel-2);
   overflow-y: auto;
+}
+
+.palette-search {
+  position: relative;
+  padding: 0 10px 8px;
+}
+
+.palette-search input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: inherit;
+  font-size: 11px;
+  padding: 5px 22px 5px 8px;
+  border: 0.5px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--text-1);
+}
+
+.palette-search .clear {
+  position: absolute;
+  right: 14px;
+  top: 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 14px;
+  cursor: pointer;
 }
 
 .groups {

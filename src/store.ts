@@ -22,6 +22,8 @@ export const engine = new PhysicsEngine();
 export const state = reactive({
   scene: createDefaultScene(),
   selectedId: null as string | null,
+  /** 多选：selectedId 是主选中（属性面板看它），selectedIds 是整组操作对象 */
+  selectedIds: [] as string[],
   selectedVertex: null as number | null,
   running: false,
   mode: 'senior' as SceneMode,
@@ -48,6 +50,9 @@ export const state = reactive({
   inspectorTab: 'props' as 'props' | 'motion' | 'force' | 'chart',
   /** 坐标系工具：创建模式 / 当前选中的坐标系 / 两步创建的中间态 */
   coordTool: false,
+  /** 标尺 / 量角器：null = 没量过；关闭工具后结果保留，Esc 或再次测量覆盖 */
+  measureTool: false,
+  measure: null as { a: Vec2Model; b: Vec2Model } | null,
   selectedCoordId: null as string | null,
   coordDraft: null as { origin: Vec2Model; rotation: number; moved: boolean } | null,
   /** 画布视口：按文档保存，切换标签时随文档恢复 */
@@ -290,6 +295,66 @@ export function select(id: string | null): void {
   state.trail = [];
   state.snapHint = null;
   state.fbd.selectedForceId = null;
+  // 成组后点其中任意一个，整组一起选中
+  const picked = id ? state.scene.entities.find((e) => e.id === id) : null;
+  const group = picked?.params.group;
+  state.selectedIds = !id
+    ? []
+    : typeof group === 'string' && group
+      ? state.scene.entities.filter((e) => e.params.group === group).map((e) => e.id)
+      : [id];
+  bumpRender();
+}
+
+/** Shift + 点击：加选 / 取消加选，主选中始终是最后点的那个 */
+export function toggleSelect(id: string): void {
+  const has = state.selectedIds.includes(id);
+  state.selectedIds = has ? state.selectedIds.filter((x) => x !== id) : [...state.selectedIds, id];
+  state.selectedId = has ? (state.selectedIds[0] ?? null) : id;
+  state.selectedCoordId = null;
+  state.selectedVertex = null;
+  state.fbd.selectedForceId = null;
+  bumpRender();
+}
+
+/** 框选：矩形内（包围盒相交）的实体全部选中 */
+export function selectMany(ids: string[]): void {
+  state.selectedIds = [...new Set(ids)];
+  state.selectedId = state.selectedIds[state.selectedIds.length - 1] ?? null;
+  state.selectedCoordId = null;
+  state.selectedVertex = null;
+  state.fbd.selectedForceId = null;
+  bumpRender();
+}
+
+/** 把当前多选打成一个组：点击组内任一对象会整组选中，Ctrl+G 可反复重组 */
+export function groupSelected(): void {
+  if (state.selectedIds.length < 2) {
+    state.status = '先选中两个以上对象（Shift + 点击或框选）';
+    return;
+  }
+  const key = uid('group');
+  withHistory(() => {
+    for (const e of state.scene.entities) {
+      if (state.selectedIds.includes(e.id)) e.params.group = key;
+    }
+  });
+  state.selectedIds = state.scene.entities.filter((e) => e.params.group === key).map((e) => e.id);
+  state.status = `已编组 ${state.selectedIds.length} 个对象`;
+  touch();
+  bumpRender();
+}
+
+export function ungroupSelected(): void {
+  const ids = state.selectedIds;
+  if (!ids.length) return;
+  withHistory(() => {
+    for (const e of state.scene.entities) {
+      if (ids.includes(e.id)) delete e.params.group;
+    }
+  });
+  state.status = '已解除编组';
+  touch();
   bumpRender();
 }
 
@@ -366,6 +431,7 @@ export function selectCoord(id: string | null): void {
   state.selectedCoordId = id;
   if (id) {
     state.selectedId = null;
+    state.selectedIds = [];
     state.selectedVertex = null;
     state.inspectorTab = 'props';
   }
@@ -761,11 +827,14 @@ export function removeSelected(): void {
     return;
   }
   if (!state.selectedId) return;
-  const i = state.scene.entities.findIndex((e) => e.id === state.selectedId);
-  if (i < 0) return;
+  const ids = state.selectedIds.length ? state.selectedIds : [state.selectedId];
   withHistory(() => {
-    state.scene.entities.splice(i, 1);
+    // 从后往前 splice，保持 entities 数组对象不变（工作区/画布都持有它）
+    for (let i = state.scene.entities.length - 1; i >= 0; i -= 1) {
+      if (ids.includes(state.scene.entities[i].id)) state.scene.entities.splice(i, 1);
+    }
     state.selectedId = null;
+    state.selectedIds = [];
     state.selectedVertex = null;
   });
   touch();
@@ -787,22 +856,34 @@ export function deleteSelectedVertex(): boolean {
   return true;
 }
 
-let clipboard: Entity | null = null;
+let clipboard: Entity[] = [];
 
 export function copySelected(): void {
-  const entity = selectedEntity();
-  if (entity) clipboard = clone(entity);
+  const ids = state.selectedIds.length ? state.selectedIds : [state.selectedId];
+  clipboard = state.scene.entities.filter((e) => ids.includes(e.id)).map((e) => clone(e));
 }
 
 export function pasteClipboard(): void {
-  if (frozenEditBlocked() || !clipboard) return;
-  const entity = clone(clipboard);
-  entity.id = uid(entity.type);
-  shiftEntity(entity, 0.6, -0.4);
-  if (entity.type === 'track' && entity.points) entity.points = entity.points.map((p) => ({ ...p }));
+  if (frozenEditBlocked() || !clipboard.length) return;
+  const pasted: Entity[] = [];
+  const groupMap = new Map<string, string>();
+  for (const src of clipboard) {
+    const entity = clone(src);
+    entity.id = uid(entity.type);
+    shiftEntity(entity, 0.6, -0.4);
+    if (entity.type === 'track' && entity.points) entity.points = entity.points.map((p) => ({ ...p }));
+    // 组 id 也要重新生成（同组仍共享新 id），否则粘贴件会和原组一起被选中
+    if (typeof entity.params.group === 'string') {
+      const old = entity.params.group;
+      if (!groupMap.has(old)) groupMap.set(old, uid('group'));
+      entity.params.group = groupMap.get(old)!;
+    }
+    pasted.push(entity);
+  }
   withHistory(() => {
-    state.scene.entities.push(entity);
-    state.selectedId = entity.id;
+    state.scene.entities.push(...pasted);
+    state.selectedIds = pasted.map((e) => e.id);
+    state.selectedId = state.selectedIds[state.selectedIds.length - 1] ?? null;
     state.selectedVertex = null;
   });
   touch();
@@ -826,6 +907,13 @@ export function nudgeSelected(dx: number, dy: number): void {
     if (entity.type === 'track' && entity.points && index !== null) {
       const p = entity.points[index];
       entity.points[index] = { x: p.x + dx, y: p.y + dy };
+      return;
+    }
+    // 多选整体微移：逐个走同一个 moveEntityBy，避免各自吸附导致相对错位
+    if (index === null && state.selectedIds.length > 1) {
+      for (const e of state.scene.entities) {
+        if (state.selectedIds.includes(e.id)) shiftEntity(e, dx, dy);
+      }
       return;
     }
     shiftEntity(entity, dx, dy);

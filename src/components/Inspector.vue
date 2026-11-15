@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { removeSelected, selectedEntity, state, updateParam, updateEntityParam, updateWorld, beginEdit, commitEdit, setParamLive, setTransformLive, setLinkEndBinding, withHistory } from '../store';
+import { groupSelected, removeSelected, selectedEntity, state, ungroupSelected, updateParam, updateEntityParam, updateWorld, beginEdit, commitEdit, setParamLive, setTransformLive, setLinkEndBinding, withHistory } from '../store';
 import { visibleFields, ENTITY_LABEL } from '../params';
 import { num, bool, hasExplicitEnds, endBodyId } from '../scene';
 import { bodyTag, effectiveFriction, effectiveRestitution, surfaceTag } from '../collision';
@@ -289,6 +289,13 @@ const collisionTable = computed(() => {
     <div v-else class="props-body">
     <div class="panel-title">属性</div>
 
+    <div v-if="state.selectedIds.length > 1" class="multi">
+      <span class="multi-count">已选 {{ state.selectedIds.length }} 个对象</span>
+      <button class="btn" @click="groupSelected">编组</button>
+      <button class="btn" @click="ungroupSelected">解组</button>
+      <div class="multi-note">拖动 / 删除 / 复制作用于全组；Ctrl+G 编组，Ctrl+Shift+G 解组</div>
+    </div>
+
     <template v-if="entity">
       <div class="head">
         <span class="dot" :style="{ background: entity.style.stroke }"></span>
@@ -550,6 +557,36 @@ const collisionTable = computed(() => {
   min-height: 0;
   overflow-y: auto;
   padding-bottom: 12px;
+}
+
+.multi {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 10px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--line);
+  border-radius: 6px;
+  background: var(--hover);
+}
+
+.multi-count {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.multi-note {
+  flex-basis: 100%;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+.multi .btn {
+  padding: 2px 8px;
+  font-size: 11px;
 }
 
 .head {

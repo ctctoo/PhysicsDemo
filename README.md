@@ -259,7 +259,7 @@ docs/                   需求分析.md（需求 + 实现记录）、document.md
 项目把「物理对不对」当成可回归的工程指标，提供 Node 侧自检（无需浏览器）。一条命令跑完全部检查：
 
 ```bash
-npm test   # 依次跑下面 8 个自检脚本，任一失败即中断
+npm test   # 依次跑下面 12 个自检脚本，任一失败即中断
 npm run build   # vue-tsc 类型检查 + Vite 生产构建
 ```
 
@@ -274,16 +274,16 @@ CI（`.github/workflows/ci.yml`）在每次 push / PR 上执行 `npm ci → npm 
 | `npm run check:workspace` | 21 项多标签保存专项验收：对象/坐标系/重力隔离、打开/切换固定回到 `t=0`、保存不落盘运行态、关闭重开、会话与视口恢复、拖动防抖与串行写入不覆盖、删除引用保护、检查点随实验删除、恢复候选限定已打开标签、复制 ID 重生成且不保留旧选择态、导入新标签、崩溃恢复、保存失败显式报错、并发切换标签不串档、损坏文件不阻断启动 | **21 通过 / 0 失败** |
 | `npm run check:field` | 9 项电磁场叠加规则：E 正交叠加 `a=qE/m`、反向 E 抵消、多个 B 与单个等效 B 的逐帧等价、回旋半径 `r=mv/(qB)`、大 B 区里嵌小 E 区时两者同时生效、场区外不受力 | **9 项全部通过** |
 | `npm run check:pick` | 12 项命中测试：面状场区覆盖物体时仍能点中物体（拖动/hover 同源），点场区空白才选中场区，覆盖「场区在前/在后」两种层序与按帧移动后的物体 | **12 项全部通过** |
+| `npm run check:external` | 11 项外力接入：Fx/Fy 每步施力且进受力管线、合力 `ΣF=ma`、默认不登记、重力仍正常登记、场力与外力的元数据不串 | **11 项全部通过** |
+| `npm run check:export` | 20 项交付导出：自包含 HTML 报告（设置/状态/受力/曲线/画布快照）、CSV 表头与数值格式、HTML 转义、空数据与空画布边界提示 | **20 项全部通过** |
+| `npm run check:components` | 77 项组件蓝图自检：几何/解析/接入状态，覆盖半圆环、V 形谷、粗糙段、抛物线、台阶、缓冲垫、单摆、电磁场、可动斜劈、定滑轮 | **77 项全部通过** |
+| `npm run check:components2` | 14 项新组件对拍：阿特伍德机 `a=(m₂−m₁)g/(m₁+m₂)`、张力 `T=2m₁m₂g/(m₁+m₂)`、绳长守恒、等质量静止、可动斜劈水平动量守恒 | **14 项全部通过** |
+| `npm run check:select` | 23 项多选与编组：单选写回 `selectedIds`、Shift 加选/取消、框选去重、编组后整组选中、解组、多选删除、多选复制粘贴（组 id 重生成且组内共享）、方向键整体微移 | **23 项全部通过** |
+| `npm run check:coordinate` | 38 项坐标系服务：世界/局部往返、旋转基、刻度、手柄几何、重心分解，以及 attached 径向解析（给了径向用径向、没给沿用保存角度） | **38 项全部通过** |
 
-另有 4 个未接入 npm scripts 的脚本，可按需运行：
+另有 2 个未接入 npm scripts 的辅助脚本：
 
 ```bash
-# 新组件蓝图几何 / 解析自检
-npx esbuild scripts/components-check.ts --bundle --platform=node --format=cjs --outfile=.audit/components-check.cjs --log-level=error && node .audit/components-check.cjs
-
-# 坐标系变换服务自检
-npx esbuild scripts/coordinate-check.ts --bundle --platform=node --format=cjs --outfile=.audit/coordinate-check.cjs --log-level=error && node .audit/coordinate-check.cjs
-
 # 场景重建性能基准
 npx esbuild scripts/bench.ts --bundle --platform=node --format=cjs --outfile=.audit/bench.cjs --log-level=error && node .audit/bench.cjs
 

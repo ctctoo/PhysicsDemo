@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   engine,
   hasSimulation,
@@ -7,6 +7,8 @@ import {
   pick,
   rebuild,
   select,
+  selectMany,
+  toggleSelect,
   selectVertex,
   state,
   touch,
@@ -92,6 +94,7 @@ watch(
     state.smooth,
     state.running,
     state.selectedId,
+    state.selectedIds.join(','),
     state.selectedCoordId,
     state.selectedVertex,
     state.trail.length,
@@ -120,6 +123,19 @@ watch(
   }
 );
 
+/** 标尺 / 量角器：开启后在画布上拖一条线段，读数画在画布上，不写进文档也不影响物理 */
+const measureTitle = computed(() =>
+  state.measureTool
+    ? '关闭标尺（Esc 清除测量线）'
+    : '标尺 / 量角器：在画布上拖一条线，读长度与倾角'
+);
+
+function toggleMeasure(): void {
+  state.measureTool = !state.measureTool;
+  if (state.measureTool) state.measure = null;
+  bumpRender();
+}
+
 function fitView(): void {
   view.zoom = 1;
   view.px = 0;
@@ -146,6 +162,14 @@ type Drag =
       /** 不带 points 的组件（半圆环 / V 形谷 / 粗糙段 / 斜面）的关键边缘点，用于端点吸附 */
       anchors: Vec2Model[] | null;
       targets: SnapTargets;
+      /** 多选拖动：除主选中外，其它选中实体的初始位姿（按同一 dx/dy 平移） */
+      group: {
+        id: string;
+        x: number;
+        y: number;
+        points: Vec2Model[] | null;
+        params: Record<string, string | number | boolean>;
+      }[];
       /** pointercancel / 中途失去捕获时用来还原 */
       before: {
         x: number;
@@ -199,6 +223,27 @@ type Drag =
     };
 
 let drag: Drag | null = null;
+/** 框选会话独立于 drag：空白按下时先不清除选择，松开才决定是"点空白"还是"框选" */
+let marquee: { pointerId: number; x0: number; y0: number; x1: number; y1: number; additive: boolean } | null = null;
+/** 标尺拖拽中的起点；松开后结果留在 state.measure 里 */
+let measureDrag: { pointerId: number; a: Vec2Model } | null = null;
+
+/**
+ * 框选命中规则：**完全包含**（窗口选择语义，类似 CAD / 设计工具）。
+ * 用相交的话，铺满全场景的地面会在每次框选时都被选中，
+ * 之后一拖就把地面带着走了 —— 完全包含能天然避开这类"背景物件"。
+ */
+function entitiesInMarquee(m: { x0: number; y0: number; x1: number; y1: number }): string[] {
+  const a = toWorld(Math.min(m.x0, m.x1), Math.min(m.y0, m.y1));
+  const b = toWorld(Math.max(m.x0, m.x1), Math.max(m.y0, m.y1));
+  const ids: string[] = [];
+  for (const e of state.scene.entities) {
+    const bb = entityBounds(e);
+    if (bb.minX < a.x || bb.maxX > b.x || bb.minY < a.y || bb.maxY > b.y) continue;
+    ids.push(e.id);
+  }
+  return ids;
+}
 let lastSnap: { point: Vec2Model; kind: SnapKind } | null = null;
 
 function sx(x: number): number {
@@ -358,6 +403,41 @@ function drawRing(e: Entity) {
   ctx.fillStyle = '#94918A';
   ctx.font = '11px sans-serif';
   ctx.fillText(`R=${r.toFixed(2)}m`, sx(e.x) + 6, sy(e.y) - 6);
+
+  /**
+   * 过顶临界提示（内壁 / 绳模型）：
+   * 物体贴在环上、跑到最高点附近时速度低于 √(gR)，就会提前脱离轨道 ——
+   * 这是课本最爱考的临界条件，直接在画布上点出来，比事后看曲线更直观。
+   */
+  if (e.params.wall === 'outer') return;
+  const g = Math.abs(state.scene.world.gravity);
+  if (g <= 0) return;
+  const vc = Math.sqrt(g * r);
+  let worst: { v: number; x: number; y: number } | null = null;
+  for (const b of Object.values(state.states)) {
+    const dx = b.x - e.x;
+    const dy = b.y - e.y;
+    if (Math.abs(Math.hypot(dx, dy) - r) > 0.3) continue; // 不在环上
+    if (dy < r * 0.65) continue; // 不在最高点附近
+    const v = Math.hypot(b.vx, b.vy);
+    if (v >= vc) continue;
+    if (!worst || v < worst.v) worst = { v, x: b.x, y: b.y };
+  }
+  if (!worst) return;
+  const words = `过顶需 v ≥ √(gR) = ${vc.toFixed(2)} m/s，当前 ${worst.v.toFixed(2)} m/s`;
+  ctx.font = '11px sans-serif';
+  const tw = ctx.measureText(words).width + 10;
+  const tx = sx(e.x) - tw / 2;
+  const ty = sy(e.y + r) - 26;
+  ctx.fillStyle = 'rgba(254,243,199,0.96)';
+  ctx.fillRect(tx, ty, tw, 17);
+  ctx.strokeStyle = '#B45309';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(tx, ty, tw, 17);
+  ctx.fillStyle = '#92400E';
+  ctx.textAlign = 'center';
+  ctx.fillText(words, sx(e.x), ty + 12);
+  ctx.textAlign = 'left';
 }
 
 let framePaths: Vec2Model[][] = [];
@@ -1375,6 +1455,77 @@ function drawEmptyHint() {
   ctx.restore();
 }
 
+/** 多选时除主选中外的其它实体：画一圈浅色虚线框，让"这一组"看得见 */
+function drawMultiSelection() {
+  if (!ctx || state.selectedIds.length < 2) return;
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = 'rgba(24,95,165,0.5)';
+  ctx.lineWidth = 1.2;
+  for (const id of state.selectedIds) {
+    if (id === state.selectedId) continue;
+    const e = state.scene.entities.find((x) => x.id === id);
+    if (!e) continue;
+    const b = entityBounds(e);
+    // 只用 sx/sy 换算（与箭头绘制同口径）：缩放只改起点，不在这里二次乘 scale
+    ctx.strokeRect(sx(b.minX), sy(b.maxY), sx(b.maxX) - sx(b.minX), sy(b.minY) - sy(b.maxY));
+  }
+  ctx.restore();
+}
+
+/** 框选橡皮筋：屏幕坐标直接画，不参与世界变换 */
+function drawMarquee() {
+  if (!ctx || !marquee) return;
+  const x = Math.min(marquee.x0, marquee.x1);
+  const y = Math.min(marquee.y0, marquee.y1);
+  const w = Math.abs(marquee.x1 - marquee.x0);
+  const h = Math.abs(marquee.y1 - marquee.y0);
+  ctx.save();
+  ctx.fillStyle = 'rgba(24,95,165,0.08)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(24,95,165,0.7)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([5, 3]);
+  ctx.strokeRect(x, y, w, h);
+  ctx.restore();
+}
+
+/** 标尺 / 量角器：一条带端点的线段 + 长度与倾角读数 */
+function drawMeasure() {
+  if (!ctx || !state.measure) return;
+  const { a, b } = state.measure;
+  const len = Math.hypot(b.x - a.x, b.y - a.y);
+  const ang = degrees(Math.atan2(b.y - a.y, b.x - a.x));
+  ctx.save();
+  ctx.strokeStyle = '#B45309';
+  ctx.lineWidth = 1.6;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(sx(a.x), sy(a.y));
+  ctx.lineTo(sx(b.x), sy(b.y));
+  ctx.stroke();
+  ctx.fillStyle = '#B45309';
+  for (const q of [a, b]) {
+    ctx.beginPath();
+    ctx.arc(sx(q.x), sy(q.y), 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const midX = (sx(a.x) + sx(b.x)) / 2;
+  const midY = (sy(a.y) + sy(b.y)) / 2;
+  const text = `${len.toFixed(2)} m · ${ang.toFixed(1)}°`;
+  ctx.font = '11px sans-serif';
+  ctx.textAlign = 'center';
+  const w = ctx.measureText(text).width + 10;
+  ctx.fillStyle = 'rgba(255,255,255,0.94)';
+  ctx.fillRect(midX - w / 2, midY - 23, w, 17);
+  ctx.strokeStyle = 'rgba(180,83,9,0.35)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(midX - w / 2, midY - 23, w, 17);
+  ctx.fillStyle = '#B45309';
+  ctx.fillText(text, midX, midY - 11);
+  ctx.restore();
+}
+
 function draw() {
   const canvas = canvasRef.value;
   if (!canvas) return;
@@ -1418,12 +1569,15 @@ function draw() {
 
   // 坐标系图层：在物理对象之上、矢量与受力箭头之下（标注不参与碰撞）
   const coordCtx = { ctx, sx, sy, scale: cam.scale, width: cam.w, height: cam.h };
-  drawCoordinateSystems(coordCtx, coordinateSystems(), state.selectedCoordId);
+  drawCoordinateSystems(coordCtx, coordinateSystems().map(liveCoord), state.selectedCoordId);
   if (state.coordDraft) drawCoordDraft(coordCtx, state.coordDraft);
 
   drawTrail();
   if (!state.fbd.enabled) for (const e of state.scene.entities) drawVectors(e);
+  drawMultiSelection();
   drawSelection();
+  drawMarquee();
+  drawMeasure();
   drawFBD();
   drawImpacts();
   drawBodyFlashes();
@@ -1578,8 +1732,28 @@ function hitHandle(e: Entity, clientX: number, clientY: number): number {  const
  * axis 不再降级成 origin：轴很长，一旦等价于「拖动原点」，
  * 轴下方的物体就永远点不中，只能先 Esc 取消坐标选中。
  */
+/**
+ * 「随物体运动」坐标系的实时解析：原点取物体当前位置，X 轴沿「物体相对旋转中心」的径向
+ * （圆周运动分析里就是课本的径向-切向分解）。
+ *
+ * 只影响绘制与命中，**不写回文档** —— 文档里保存的 origin 是旋转中心基准，
+ * 一旦被逐帧覆盖，切回全局坐标系时就找不到原来的位置了。
+ */
+function liveCoord(cs: CoordinateSystem): CoordinateSystem {
+  if (cs.type !== 'attached' || !cs.attachedBodyId) return cs;
+  const body = state.states[cs.attachedBodyId] ?? state.states[`${cs.attachedBodyId}#bob`];
+  if (!body) return cs;
+  const radial = { x: body.x - cs.origin.x, y: body.y - cs.origin.y };
+  const hasRadial = Math.hypot(radial.x, radial.y) > 0.05;
+  return {
+    ...cs,
+    origin: { x: body.x, y: body.y },
+    rotation: hasRadial ? normalizeRotation(Math.atan2(radial.y, radial.x)) : cs.rotation,
+  };
+}
+
 function coordHitAt(p: Vec2Model): { cs: CoordinateSystem; handle: CoordHandleKind } | null {
-  const list = coordinateSystems();
+  const list = coordinateSystems().map(liveCoord);
   const sel = list.find((c) => c.id === state.selectedCoordId);
   if (sel) {
     const h = hitCoordinate(sel, p, cam.scale);
@@ -1655,6 +1829,16 @@ function revertDrag(session: Drag): void {
       if (session.before.points) entity.points = session.before.points.map((q) => ({ ...q }));
       entity.params = { ...session.before.params };
     }
+    if (session.kind === 'body') {
+      for (const g of session.group) {
+        const other = state.scene.entities.find((x) => x.id === g.id);
+        if (!other) continue;
+        other.x = g.x;
+        other.y = g.y;
+        if (g.points) other.points = g.points.map((q) => ({ ...q }));
+        other.params = { ...g.params };
+      }
+    }
     lastSnap = null;
     state.snapHint = null;
     endEdit();
@@ -1709,6 +1893,16 @@ function beginPointer(ev: PointerEvent) {
 
   const p = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
 
+  // 标尺 / 量角器：拖出一条线段，实时显示长度与倾角（纯叠加，不影响物理）
+  if (state.measureTool) {
+    measureDrag = { pointerId: ev.pointerId, a: { ...p } };
+    state.measure = { a: { ...p }, b: { ...p } };
+    el.setPointerCapture(ev.pointerId);
+    el.style.cursor = 'crosshair';
+    bumpRender();
+    return;
+  }
+
   // 坐标系工具：按下定原点，拖动定 X 轴正方向，松开确认
   if (state.coordTool) {
     beginCoordDraft(p);
@@ -1725,6 +1919,12 @@ function beginPointer(ev: PointerEvent) {
   if (ch && (ch.handle !== 'axis' || !hit)) {
     if (ch.handle === 'axis') {
       selectCoord(ch.cs.id);
+      return;
+    }
+    if (ch.cs.type === 'attached' && (ch.handle === 'origin' || ch.handle === 'rotate')) {
+      // 随物体运动的坐标系：原点与方向由物体实时决定，拖动只会和每帧重新解析打架
+      selectCoord(ch.cs.id);
+      state.status = '随物体运动的坐标系由物体位置决定，原点/方向不可拖动（轴端仍可调长度）';
       return;
     }
     beginEdit();
@@ -1814,7 +2014,26 @@ function beginPointer(ev: PointerEvent) {
   }
 
   if (!hit) {
+    if (!hasSimulation()) {
+      // 空白拖框选择；只点一下不拖，pointerup 里按"取消选择"处理
+      marquee = {
+        pointerId: ev.pointerId,
+        x0: ev.clientX - rect.left,
+        y0: ev.clientY - rect.top,
+        x1: ev.clientX - rect.left,
+        y1: ev.clientY - rect.top,
+        additive: ev.shiftKey,
+      };
+      el.setPointerCapture(ev.pointerId);
+      return;
+    }
     select(null);
+    return;
+  }
+
+  // Shift + 点击：加选（组操作），不进入拖动会话
+  if (ev.shiftKey && !hasSimulation()) {
+    toggleSelect(hit.id);
     return;
   }
 
@@ -1852,6 +2071,18 @@ function beginPointer(ev: PointerEvent) {
     points: hit.points ? hit.points.map((q) => ({ ...q })) : null,
     anchors,
     targets: collectTargets(state.scene, hit.id, framePaths),
+    group:
+      state.selectedIds.length > 1 && state.selectedIds.includes(hit.id)
+        ? state.scene.entities
+            .filter((e) => state.selectedIds.includes(e.id) && e.id !== hit.id)
+            .map((e) => ({
+              id: e.id,
+              x: e.x,
+              y: e.y,
+              points: e.points ? e.points.map((q) => ({ ...q })) : null,
+              params: { ...e.params },
+            }))
+        : [],
     before: {
       x: hit.x,
       y: hit.y,
@@ -1877,6 +2108,28 @@ function onPointerMove(ev: PointerEvent) {
     view.px = panning.px + (ev.clientX - panning.x);
     view.py = panning.py + (ev.clientY - panning.y);
     applyView();
+    return;
+  }
+
+  // 标尺：只更新终点，不动物体
+  if (measureDrag) {
+    if (ev.pointerId !== measureDrag.pointerId) return;
+    const mRect = el.getBoundingClientRect();
+    const q = toWorld(ev.clientX - mRect.left, ev.clientY - mRect.top);
+    state.measure = { a: { ...measureDrag.a }, b: q };
+    el.style.cursor = 'crosshair';
+    bumpRender();
+    return;
+  }
+
+  // 框选：只更新橡皮筋矩形，不动任何实体
+  if (marquee) {
+    if (ev.pointerId !== marquee.pointerId) return;
+    const mRect = el.getBoundingClientRect();
+    marquee.x1 = ev.clientX - mRect.left;
+    marquee.y1 = ev.clientY - mRect.top;
+    el.style.cursor = 'crosshair';
+    bumpRender();
     return;
   }
 
@@ -1931,7 +2184,7 @@ function onPointerMove(ev: PointerEvent) {
   }
 
   if (!drag) {
-    if (state.coordTool) {
+    if (state.measureTool || state.coordTool) {
       el.style.cursor = 'crosshair';
       return;
     }
@@ -2115,6 +2368,22 @@ function onPointerMove(ev: PointerEvent) {
       entity.params.bx = bbx + dx;
       entity.params.by = bby + dy;
     }
+    // 多选：其余选中实体按完全相同的增量平移，避免逐个吸附造成相对位移漂移
+    for (const g of drag.group) {
+      const other = state.scene.entities.find((x) => x.id === g.id);
+      if (!other) continue;
+      other.x = g.x + dx;
+      other.y = g.y + dy;
+      if (other.type === 'track' && g.points) {
+        other.points = g.points.map((q) => ({ x: q.x + dx, y: q.y + dy }));
+      }
+      const gbx = g.params.bx;
+      const gby = g.params.by;
+      if (typeof gbx === 'number' && typeof gby === 'number') {
+        other.params.bx = gbx + dx;
+        other.params.by = gby + dy;
+      }
+    }
     bumpRender();
   }
   el.style.cursor = 'move';
@@ -2149,6 +2418,38 @@ function onPointerUp(ev: PointerEvent) {
     panning = null;
     markViewportDirty();
     releaseCapture(el, ev.pointerId);
+    return;
+  }
+
+  if (measureDrag && ev.pointerId === measureDrag.pointerId) {
+    const a = measureDrag.a;
+    measureDrag = null;
+    releaseCapture(el, ev.pointerId);
+    // 只是一次点击（没拖出距离）：当作清空测量
+    if (state.measure && Math.hypot(state.measure.b.x - a.x, state.measure.b.y - a.y) < 0.05) {
+      state.measure = null;
+    } else if (state.measure) {
+      const len = Math.hypot(state.measure.b.x - a.x, state.measure.b.y - a.y);
+      state.status = `测量：${len.toFixed(2)} m`;
+    }
+    bumpRender();
+    return;
+  }
+
+  if (marquee && ev.pointerId === marquee.pointerId) {
+    const m = marquee;
+    marquee = null;
+    releaseCapture(el, ev.pointerId);
+    const moved = Math.hypot(m.x1 - m.x0, m.y1 - m.y0);
+    if (moved < DRAG_THRESHOLD) {
+      // 空白处单击：取消选择（Shift 单击空白保持原选择）
+      if (!m.additive) select(null);
+    } else {
+      const ids = entitiesInMarquee(m);
+      selectMany(m.additive ? [...state.selectedIds, ...ids] : ids);
+      state.status = ids.length ? `框选 ${ids.length} 个对象` : '框选范围内没有对象';
+    }
+    bumpRender();
     return;
   }
 
@@ -2189,6 +2490,21 @@ function onPointerCancel(ev: PointerEvent) {
   const el = canvasRef.value;
   pointers.delete(ev.pointerId);
 
+  // 框选只画了一根橡皮筋：取消即丢弃，不改动选择
+  if (measureDrag && ev.pointerId === measureDrag.pointerId) {
+    measureDrag = null;
+    state.measure = null;
+    releaseCapture(el, ev.pointerId);
+    bumpRender();
+    return;
+  }
+  if (marquee && ev.pointerId === marquee.pointerId) {
+    marquee = null;
+    releaseCapture(el, ev.pointerId);
+    bumpRender();
+    return;
+  }
+
   if (pinch) {
     if (pointers.size < 2) {
       pinch = null;
@@ -2226,6 +2542,16 @@ function onLostCapture(ev: PointerEvent) {
   if (panning && panning.pointerId === ev.pointerId) {
     panning = null;
     markViewportDirty();
+    return;
+  }
+  if (marquee && marquee.pointerId === ev.pointerId) {
+    marquee = null;
+    bumpRender();
+    return;
+  }
+  if (measureDrag && measureDrag.pointerId === ev.pointerId) {
+    measureDrag = null;
+    bumpRender();
     return;
   }
   if (!drag || drag.pointerId !== ev.pointerId) return;
@@ -2302,6 +2628,9 @@ onBeforeUnmount(() => {
       @contextmenu.prevent
       @dblclick="onDoubleClick"
     ></canvas>
+    <button class="fit measure-btn" :class="{ on: state.measureTool }" :title="measureTitle" @click="toggleMeasure">
+      标尺
+    </button>
     <button class="fit" @click="fitView">适应窗口</button>
   </div>
 </template>
@@ -2348,5 +2677,15 @@ canvas:focus-visible {
 .fit:hover {
   color: var(--text);
   border-color: var(--text-3);
+}
+
+.measure-btn {
+  right: 84px;
+}
+
+.measure-btn.on {
+  color: #fff;
+  background: #b45309;
+  border-color: #b45309;
 }
 </style>

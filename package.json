@@ -10,7 +10,7 @@
     "dist:win": "npm run build && node scripts/prepare-electron.mjs && electron-builder --win --x64",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "npm run check:physics && npm run check:templates && npm run check:runtime && npm run check:workspace && npm run check:field && npm run check:pick && npm run check:external && npm run check:export && npm run check:components && npm run check:components2 && npm run check:coordinate",
+    "test": "npm run check:physics && npm run check:templates && npm run check:runtime && npm run check:workspace && npm run check:field && npm run check:pick && npm run check:external && npm run check:export && npm run check:components && npm run check:components2 && npm run check:select && npm run check:coordinate",
     "check:physics": "esbuild scripts/physics-check.ts --bundle --platform=node --format=cjs --outfile=.audit/physics-check.cjs --log-level=error && node .audit/physics-check.cjs",
     "check:runtime": "esbuild scripts/smoke-runtime.ts --bundle --platform=node --format=cjs --outfile=.audit/smoke-runtime.cjs --log-level=error && node .audit/smoke-runtime.cjs",
     "check:workspace": "esbuild scripts/workspace-check.ts --bundle --platform=node --format=cjs --outfile=.audit/workspace-check.cjs --log-level=error && node .audit/workspace-check.cjs",
@@ -20,6 +20,7 @@
     "check:external": "esbuild scripts/external-check.ts --bundle --platform=node --format=cjs --outfile=.audit/external-check.cjs --log-level=error && node .audit/external-check.cjs",
     "check:export": "esbuild scripts/export-check.ts --bundle --platform=node --format=cjs --outfile=.audit/export-check.cjs --log-level=error && node .audit/export-check.cjs",
     "check:components2": "esbuild scripts/components2-check.ts --bundle --platform=node --format=cjs --outfile=.audit/components2-check.cjs --log-level=error && node .audit/components2-check.cjs",
+    "check:select": "esbuild scripts/select-check.ts --bundle --platform=node --format=cjs --outfile=.audit/select-check.cjs --log-level=error && node .audit/select-check.cjs",
     "check:pick": "esbuild scripts/pick-check.ts --bundle --platform=node --format=cjs --outfile=.audit/pick-check.cjs --log-level=error && node .audit/pick-check.cjs",
     "check:field": "esbuild scripts/field-check.ts --bundle --platform=node --format=cjs --outfile=.audit/field-check.cjs --log-level=error && node .audit/field-check.cjs"
   },
