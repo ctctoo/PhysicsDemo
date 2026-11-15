@@ -2237,6 +2237,7 @@ onBeforeUnmount(() => {
   <div ref="host" class="stage">
     <canvas
       ref="canvasRef"
+      data-stage="main"
       tabindex="0"
       aria-label="实验画布：点击选中物体，拖动移动，滚轮缩放，Alt 或中键拖拽平移；方向键微调选中对象"
       @pointerdown="beginPointer"

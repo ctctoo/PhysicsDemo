@@ -17,6 +17,35 @@ export interface ParamField {
 const BOTH: SceneMode = 'junior';
 const SENIOR: SceneMode = 'senior';
 
+/**
+ * 手动施加的恒力。接通 physics-state 里早就预留、但一直没有来源的 external 力类型：
+ * 力由引擎每步施加并登记进统一受力管线，受力图 / 合力 / 实验报告都会显示它。
+ */
+const EXTERNAL_FIELDS: ParamField[] = [
+  {
+    key: 'fx',
+    label: '外力 Fx',
+    unit: 'N',
+    kind: 'number',
+    min: -100,
+    max: 100,
+    step: 0.5,
+    hint: '沿 +x 方向的恒力（负值为向左）；与重力、场力一样每步施加，受力图中显示为「外力」',
+    mode: SENIOR,
+  },
+  {
+    key: 'fy',
+    label: '外力 Fy',
+    unit: 'N',
+    kind: 'number',
+    min: -100,
+    max: 100,
+    step: 0.5,
+    hint: '沿 +y 方向的恒力（负值为向下）；可用于演示拉力、推力与 F=ma',
+    mode: SENIOR,
+  },
+];
+
 export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
   arc: BLUEPRINT_BY_TYPE.arc.fields,
   valley: BLUEPRINT_BY_TYPE.valley.fields,
@@ -109,6 +138,7 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
       hint: '只有电磁场区域内的带电体才受场力：F = qE（正电荷沿电场方向受力），磁场中做圆周运动',
       mode: SENIOR,
     },
+    ...EXTERNAL_FIELDS,
   ],
   ball: [
     { key: 'mass', label: '质量', unit: 'kg', kind: 'number', min: 0.05, max: 20, step: 0.05, mode: BOTH },
@@ -155,6 +185,7 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
       hint: '只有电磁场区域内的带电体才受场力：F = qE（正电荷沿电场方向受力），磁场中做圆周运动',
       mode: SENIOR,
     },
+    ...EXTERNAL_FIELDS,
   ],
   wall: [
     { key: 'thickness', label: '厚度', unit: 'm', kind: 'number', min: 0.1, max: 2, step: 0.05, mode: BOTH },

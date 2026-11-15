@@ -16,6 +16,7 @@ import {
   undo,
 } from '../store';
 import { workspace } from '../workspace/WorkspaceManager';
+import { exportCurrentReport, exportStagePng, safeFileName } from '../exporters';
 
 const emit = defineEmits<{ (e: 'help'): void }>();
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -78,6 +79,17 @@ function exportLegacyScene() {
   a.click();
   URL.revokeObjectURL(url);
   view.fileMenuOpen = false;
+}
+
+/** 自包含 HTML 实验报告：运动状态 / 受力列表 / 过程曲线 / 画布快照 */
+function exportReport() {
+  view.fileMenuOpen = false;
+  exportCurrentReport();
+}
+
+function exportScreenshot() {
+  view.fileMenuOpen = false;
+  exportStagePng(`${safeFileName(state.scene.meta.name)}-画布.png`);
 }
 
 function openRecent(id: string) {
@@ -194,6 +206,9 @@ onBeforeUnmount(() => window.removeEventListener('click', closeMenu));
           <button class="mi" role="menuitem" @click="openFilePicker">导入（新标签打开）</button>
           <button class="mi" role="menuitem" @click="workspace.exportCurrent()">导出 .physdemo</button>
           <button class="mi" role="menuitem" @click="exportLegacyScene">导出旧版场景 JSON</button>
+          <div class="menu-sep"></div>
+          <button class="mi" role="menuitem" title="含实验设置、瞬时运动状态、受力列表、过程曲线与画布快照，可打印为 PDF" @click="exportReport">导出实验报告 (.html)</button>
+          <button class="mi" role="menuitem" title="把当前画布（含受力矢量与轨迹）保存为 PNG" @click="exportScreenshot">导出现场截图 (.png)</button>
           <div class="menu-sep"></div>
           <button class="mi" role="menuitem" :aria-pressed="view.autoSaveEnabled" @click="workspace.setAutoSave(!view.autoSaveEnabled)">
             {{ view.autoSaveEnabled ? '暂停自动保存' : '开启自动保存' }}

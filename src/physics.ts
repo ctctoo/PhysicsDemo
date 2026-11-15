@@ -614,6 +614,36 @@ export class PhysicsEngine {
   }
 
   /**
+   * 手动施加的恒力：接通 physics-state 里预留的 external 力类型。
+   *
+   * 必须与场力一样登记进统一受力管线，否则受力图、合力与实验报告都会漏掉它。
+   * 处于圆环解析约束下的物体由 stepBeads 直接给速度，applyForce 不会生效，
+   * 这里跳过，避免出现「画了箭头但物体不动」的不一致。
+   */
+  private applyExternalForces(): void {
+    for (const [id, body] of this.dynamicBodies) {
+      if (!body.isDynamic?.()) continue;
+      const e = this.entityMap.get(id);
+      if (!e) continue;
+      const fx = num(e, 'fx', 0);
+      const fy = num(e, 'fy', 0);
+      if ((!fx && !fy) || !Number.isFinite(fx) || !Number.isFinite(fy)) continue;
+      if (this.beads.some((b) => b.id === id && b.contact)) continue;
+      const p = body.getPosition();
+      // 外力做功不能被引擎的「轨道能量兜正」误当成接触损失补掉
+      this.fieldBodies.add(id);
+      body.applyForce(new Vec2(fx, fy), new Vec2(p.x, p.y), true);
+      this.aggregator.add(id, 'external', { x: fx, y: fy }, { x: p.x, y: p.y }, {
+        id: `external:${id}`,
+        sourceId: id,
+        sourceLabel: '手动施加',
+        symbol: 'F外',
+        label: '外力',
+      });
+    }
+  }
+
+  /**
    * 连接件（弹簧/绳）两端的实际连接情况，供画布渲染。
    * 端点会吸附到刚体表面 / 固定面，运动中的自由端被物块"接住"后也会跟着走，
    * 画布要显示的就是这个真实连接，而不是组件参数上的静态位置。
@@ -1604,6 +1634,7 @@ export class PhysicsEngine {
      *  否则同一步会同时吃到 applyFieldForces 和解析场的两份力。 */
     this.captureBeads();
     this.applyFieldForces();    // 电磁场：qE 与洛伦兹力（速度旋转，不做功）
+    this.applyExternalForces(); // 手动施加的恒力（external），lastForces 里可见
     this.beforeGuide();
     this.world.step(dt, 8, 3);       // 回调中采集接触冲量 → 支持力 / 接触摩擦力
     this.collectSleepingContacts();  // 静止物体睡眠后不再触发 post-solve，补读求解器保存的冲量

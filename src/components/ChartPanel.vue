@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { endScrub, recordedFrames, renderRevision, seekToTime, selectedBody, state } from '../store';
 import { startLoop } from '../loop';
 import { vlen } from '../physics-state';
+import { exportSeriesCsv, safeFileName } from '../exporters';
 import type { PhysicsBody } from '../physics-state';
 
 type QuantKey = 'speed' | 'x' | 'y' | 'accel' | 'energy';
@@ -245,6 +246,23 @@ function fmt(v: number): string {
   return v.toFixed(2);
 }
 
+/** 当前这条曲线导出为 CSV，数据与图上画的是同一组快照点 */
+function exportCsv() {
+  const s = buildSeries();
+  if (!s || !s.ts.length) {
+    window.alert('当前还没有可导出的曲线数据，请先播放或单步录制一段仿真。');
+    return;
+  }
+  const q = QUANTS.find((k) => k.key === quantity.value)!;
+  exportSeriesCsv(
+    s.ts,
+    s.vs,
+    q.label,
+    q.unit,
+    `${safeFileName(state.scene.meta.name)}-${q.key}.csv`
+  );
+}
+
 function loop() {
   const rev = renderRevision();
   if (rev !== lastRev || quantity.value !== lastQty || state.selectedId !== lastSel || sizeDirty) {
@@ -302,7 +320,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="chart-panel">
-    <div class="cp-title">曲线 <span v-if="body">· {{ body.name }}</span></div>
+    <div class="cp-title">
+      曲线 <span v-if="body">· {{ body.name }}</span>
+      <button class="cp-export" title="把当前曲线的时间与数值导出为 CSV" @click="exportCsv">导出 CSV</button>
+    </div>
     <div class="cp-quants">
       <button
         v-for="q in QUANTS"
@@ -345,6 +366,23 @@ onBeforeUnmount(() => {
 
 .cp-title span {
   color: var(--accent);
+}
+
+.cp-export {
+  float: right;
+  font-family: inherit;
+  font-size: 10px;
+  color: var(--text-2);
+  background: var(--panel-2);
+  border: 0.5px solid var(--line);
+  border-radius: 5px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.cp-export:hover {
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .cp-quants {
