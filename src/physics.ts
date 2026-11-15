@@ -1,4 +1,4 @@
-import { World, Vec2, Box, Circle, Chain, DistanceJoint, RopeJoint, Settings } from 'planck';
+import { World, Vec2, Box, Circle, Chain, Polygon, DistanceJoint, RopeJoint, Settings } from 'planck';
 import type { BodyState, Entity, Scene, Vec2Model } from './types';
 import { linkEnds, nearestPointOnEntity, num, str, bool, hasExplicitEnds, endBodyId, pendulumEnds, pendulumBobId } from './scene';
 import { resolvePaths } from './paths';
@@ -151,6 +151,21 @@ interface CombinedField {
   ids: string[];
 }
 
+/**
+ * 理想定滑轮：轮体本身不参与碰撞，两端物体由一根不可伸长绳耦合。
+ * 绳长约束 (y_w − y_A) + (y_w − y_B) = rest，等价于 v_A.y + v_B.y = 0，
+ * 用冲量法求解张力，重力自然给出阿特伍德加速度 a = (m_B − m_A)g/(m_A + m_B)。
+ */
+interface PulleySpec {
+  id: string;
+  x: number;
+  y: number;
+  r: number;
+  aId: string | null;
+  bId: string | null;
+  rest: number;
+}
+
 interface Bead {
   id: string;
   ringId: string;
@@ -212,6 +227,9 @@ export class PhysicsEngine {
   private linkMap = new Map<string, Link>();
   private belts: Belt[] = [];
   private fields: FieldSpec[] = [];
+  /** 理想定滑轮的等长约束；两端物体登记进 pulleyBodies，不参与过弯导向 */
+  private pulleys: PulleySpec[] = [];
+  private pulleyBodies = new Set<string>();
   /** 本步处在电磁场里的带电体：这类物体不能再走"按重力势能补速率"的过弯导向 */
   private fieldBodies = new Set<string>();
   private segments: { ax: number; ay: number; bx: number; by: number }[] = [];
@@ -296,7 +314,9 @@ export class PhysicsEngine {
       else if (e.type === 'ground' || e.type === 'incline') this.buildStatic(world, e);
       else if (e.type === 'belt') this.buildBelt(world, e);
       else if (e.type === 'block' || e.type === 'ball') this.buildDynamic(world, e);
+      else if (e.type === 'wedge') this.buildWedge(world, e);
       else if (e.type === 'efield') this.fields.push(this.buildField(e));
+      else if (e.type === 'pulley') this.buildPulley(world, e);
     }
     // 连接件先建：圆环接管前要知道哪些物体被绳/弹簧连着（它们不能变成 Bead）
     this.buildLinks(world, scene);
@@ -307,6 +327,7 @@ export class PhysicsEngine {
       if (link.b.bodyId) this.linkedBodies.add(link.b.bodyId);
     }
     this.markLinkedFilters();
+    this.attachPulleys();
     for (const ring of rings) this.attachRing(world, ring);
     this.placeBeads();
     this.capture();
@@ -325,6 +346,129 @@ export class PhysicsEngine {
       ey: E * Math.sin(dir),
       B: num(e, 'B', 0),
     };
+  }
+
+  /**
+   * 可动斜劈：动态三角形刚体。斜边就是可站立斜面，底面在地面上滑动。
+   * 刻意不进 paths.ts 的静态焊接路径——它是会动的，焊进 Chain 就等于固定住了。
+   */
+  private buildWedge(world: any, e: Entity): void {
+    const len = Math.max(0.2, num(e, 'length', 3));
+    const h = len * Math.tan((num(e, 'angle', 30) * Math.PI) / 180);
+    const mass = Math.max(0.05, num(e, 'mass', 2));
+    const friction = num(e, 'friction', 0);
+    const restitution = num(e, 'restitution', 0);
+    const body = world.createBody({
+      type: 'dynamic',
+      position: new Vec2(e.x, e.y),
+      angle: (e.rotation * Math.PI) / 180,
+      linearDamping: 0,
+      // 斜劈保持水平：被滑块撞一下就翻倒的话，课本的动量守恒模型没法演示
+      angularDamping: 0.4,
+      bullet: true,
+    });
+    const area = Math.max(1e-4, (len * h) / 2);
+    const fixture = body.createFixture(
+      new Polygon([new Vec2(0, 0), new Vec2(len, 0), new Vec2(len, h)]),
+      { density: mass / area, friction, restitution }
+    );
+    fixture.setUserData(bodyTag(friction, restitution, e.id, e.name));
+    this.dynamicBodies.set(e.id, body);
+    this.bodyIds.set(body, e.id);
+    this.radiusMap.set(e.id, Math.max(len, h) / 2);
+    this.massMap.set(e.id, body.getMass());
+  }
+
+  /** 轮体只是绕绳的几何标记：设为 sensor，避免物体撞到轮缘（理想滑轮不接触） */
+  private buildPulley(world: any, e: Entity): void {
+    const r = Math.max(0.05, num(e, 'radius', 0.35));
+    const wheel = world.createBody({ type: 'static', position: new Vec2(e.x, e.y) });
+    wheel.createFixture(new Circle(r), { isSensor: true });
+    this.pulleys.push({ id: e.id, x: e.x, y: e.y, r, aId: null, bId: null, rest: 0 });
+  }
+
+  /** 所有刚体建完后，把轮左右两侧最近的物体接到同一根绳上 */
+  private attachPulleys(): void {
+    for (const p of this.pulleys) {
+      const candidates: { id: string; x: number; y: number }[] = [];
+      for (const [id, body] of this.dynamicBodies) {
+        const pos = body.getPosition();
+        if (pos.y > p.y - p.r) continue; // 绳两端必须垂在轮下方
+        candidates.push({ id, x: pos.x, y: pos.y });
+      }
+      const nearest = (targetX: number, exclude?: string) => {
+        let best: { id: string; x: number; y: number } | null = null;
+        let bestD = Infinity;
+        for (const c of candidates) {
+          if (c.id === exclude) continue;
+          const d = Math.abs(c.x - targetX);
+          if (d < bestD) {
+            bestD = d;
+            best = c;
+          }
+        }
+        return bestD <= p.r + 1.5 ? best : null;
+      };
+      const a = nearest(p.x - p.r);
+      const b = nearest(p.x + p.r, a?.id);
+      if (!a || !b) continue;
+      p.aId = a.id;
+      p.bId = b.id;
+      p.rest = (p.y - a.y) + (p.y - b.y);
+      this.pulleyBodies.add(a.id);
+      this.pulleyBodies.add(b.id);
+    }
+  }
+
+  /**
+   * 理想绳约束：按冲量法解 v_A.y + v_B.y = 0 并登记张力。
+   * 绳只能拉不能推，λ < 0（绳会松弛）时不施加约束。
+   */
+  private stepPulleys(dt: number): void {
+    for (const p of this.pulleys) {
+      if (!p.aId || !p.bId) continue;
+      const A = this.dynamicBodies.get(p.aId);
+      const B = this.dynamicBodies.get(p.bId);
+      const mA = this.massMap.get(p.aId) ?? 0;
+      const mB = this.massMap.get(p.bId) ?? 0;
+      if (!A || !B || mA <= 0 || mB <= 0) continue;
+      const invA = 1 / mA;
+      const invB = 1 / mB;
+      const wa = invA / (invA + invB);
+
+      const pa = A.getPosition();
+      const pb = B.getPosition();
+      const err = (p.y - pa.y) + (p.y - pb.y) - p.rest;
+      if (Math.abs(err) > 1e-9) {
+        A.setPosition(new Vec2(pa.x, pa.y + err * wa));
+        B.setPosition(new Vec2(pb.x, pb.y + err * (1 - wa)));
+      }
+
+      const va = A.getLinearVelocity();
+      const vb = B.getLinearVelocity();
+      const lambda = Math.max(0, -(va.y + vb.y) / (invA + invB));
+      if (lambda <= 0) continue;
+      A.setLinearVelocity(new Vec2(va.x, va.y + lambda * invA));
+      B.setLinearVelocity(new Vec2(vb.x, vb.y + lambda * invB));
+      const T = lambda / dt;
+      const label = this.entityMap.get(p.id)?.name ?? '定滑轮';
+      const pa2 = A.getPosition();
+      const pb2 = B.getPosition();
+      this.aggregator.add(p.aId, 'tension', { x: 0, y: T }, { x: pa2.x, y: pa2.y }, {
+        id: `tension:${p.id}:${p.aId}`,
+        sourceId: p.id,
+        sourceLabel: label,
+        symbol: 'T',
+        label: '绳张力',
+      });
+      this.aggregator.add(p.bId, 'tension', { x: 0, y: T }, { x: pb2.x, y: pb2.y }, {
+        id: `tension:${p.id}:${p.bId}`,
+        sourceId: p.id,
+        sourceLabel: label,
+        symbol: 'T',
+        label: '绳张力',
+      });
+    }
   }
 
   private buildStatic(world: any, e: Entity): void {
@@ -1530,7 +1674,7 @@ export class PhysicsEngine {
   private guideEligible(id: string): boolean {
     const e = this.entityMap.get(id);
     if (!e || (e.type !== 'block' && e.type !== 'ball')) return false;
-    if (this.fieldBodies.has(id)) return false;
+    if (this.fieldBodies.has(id) || this.pulleyBodies.has(id)) return false;
     return !bool(e, 'spin', false) && !this.linkedBodies.has(id);
   }
 
@@ -1640,6 +1784,7 @@ export class PhysicsEngine {
     this.collectSleepingContacts();  // 静止物体睡眠后不再触发 post-solve，补读求解器保存的冲量
     this.afterGuide(dt);
     this.stepBeads(dt);        // 圆环解析约束 → 支持力
+    this.stepPulleys(dt);      // 理想定滑轮：绳长约束与张力
     this.addJointReactions(dt); // 绳 / 轻杆关节反力
     // 积分完再同步一次连接件端点：否则快照里的端点还是步进前的质心，
     // 与同一帧的刚体位置差一个步长（约 0.01 m），画面上是一帧滞后。
@@ -1987,6 +2132,8 @@ export class PhysicsEngine {
     this.ropeJoints = [];
     this.belts = [];
     this.fields = [];
+    this.pulleys = [];
+    this.pulleyBodies.clear();
     this.fieldBodies.clear();
     this.segments = [];
     this.arcSegments = [];

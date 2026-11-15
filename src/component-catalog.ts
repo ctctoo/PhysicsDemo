@@ -132,6 +132,24 @@ export const CATALOG: CatalogItem[] = [
       '<path d="M9 21 V11 M9 11 l-2 3 M9 11 l2 3 M15 21 V11 M15 11 l-2 3 M15 11 l2 3 M21 21 V11 M21 11 l-2 3 M21 11 l2 3" fill="none" stroke="#0891B2" stroke-width="1.3" stroke-linecap="round"/>',
     isNew: true,
   },
+
+  // ---------------- 阶段 2 新增：动态斜劈 / 定滑轮 ----------------
+  {
+    type: 'wedge',
+    label: '可动斜劈',
+    desc: '动量守恒与相对运动',
+    category: 'body',
+    icon: '<path d="M4 22 L24 22 L24 8 Z" fill="#F1EFE8" stroke="#8A877E" stroke-width="1.6" stroke-linejoin="round"/>',
+    isNew: true,
+  },
+  {
+    type: 'pulley',
+    label: '定滑轮',
+    desc: '绳约束 / 阿特伍德机',
+    category: 'link',
+    icon: stroke('M15 10 a5 5 0 1 0 0.01 0 M15 5 V2 M9 10 V24 M21 10 V24'),
+    isNew: true,
+  },
 ];
 
 export const CATALOG_BY_TYPE: Record<string, CatalogItem> = Object.fromEntries(

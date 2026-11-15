@@ -36,7 +36,8 @@ const spec: ArcSpec = { radius: R, sweep: 180, opening: 'up', wall: 'inner', sam
 /* ---------------- 1. 蓝图结构 ---------------- */
 {
   const existing = new Set(Object.keys(ENTITY_LABEL));
-  const integrated = new Set(['arc', 'valley', 'rough', 'parabola', 'stairs', 'bumper', 'pendulum', 'efield']);
+  // 阶段 2 完成后，10 个蓝图已全部接入物理引擎
+  const integrated = new Set(['arc', 'valley', 'rough', 'parabola', 'stairs', 'bumper', 'pendulum', 'efield', 'wedge', 'pulley']);
   const seen = new Set<string>();
   for (const bp of BLUEPRINTS) {
     check(`蓝图结构完整：${bp.label}`, validateBlueprint(bp).length === 0, validateBlueprint(bp).join('; '));

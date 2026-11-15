@@ -28,6 +28,8 @@ export const STYLE: Record<EntityType, { fill: string; stroke: string }> = {
   bumper: { fill: '#E8F1E6', stroke: '#1D9E75' },
   pendulum: { fill: 'none', stroke: '#8A877E' },
   efield: { fill: 'rgba(8,145,178,0.07)', stroke: '#0891B2' },
+  wedge: { fill: '#F1EFE8', stroke: '#8A877E' },
+  pulley: { fill: 'none', stroke: '#8A877E' },
 };
 
 /**
@@ -196,6 +198,13 @@ export function createEntity(type: EntityType, x: number, y: number): Entity {
   if (type === 'efield') {
     base.params = { width: 6, height: 4, E: 20, edir: 90, B: 0 };
   }
+  if (type === 'wedge') {
+    // x/y 是斜劈左下角；斜边从左下升到右上，可在地面上水平滑动
+    base.params = { mass: 2, angle: 30, length: 3, friction: 0 };
+  }
+  if (type === 'pulley') {
+    base.params = { radius: 0.35 };
+  }
   return base;
 }
 
@@ -296,6 +305,15 @@ export function entityBounds(e: Entity): { minX: number; minY: number; maxX: num
     const w = num(e, 'width', 6) / 2;
     const h = num(e, 'height', 4) / 2;
     return { minX: e.x - w, minY: e.y - h, maxX: e.x + w, maxY: e.y + h };
+  }
+  if (e.type === 'wedge') {
+    const len = num(e, 'length', 3);
+    const h = len * Math.tan((num(e, 'angle', 30) * Math.PI) / 180);
+    return { minX: e.x, minY: e.y, maxX: e.x + len, maxY: e.y + h };
+  }
+  if (e.type === 'pulley') {
+    const r = num(e, 'radius', 0.35);
+    return { minX: e.x - r, minY: e.y - r, maxX: e.x + r, maxY: e.y + r };
   }
   if (e.type === 'pendulum') {
     const { pivot, bob, radius } = pendulumEnds(e);

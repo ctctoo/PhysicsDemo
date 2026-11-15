@@ -385,6 +385,58 @@ function nearestTrackAngle(x: number, y: number, maxDist = 0.8): number | null {
   return bestD <= maxDist ? angle : null;
 }
 
+/** 可动斜劈：三角形与动态碰撞体完全一致，位置/姿态取当前刚体 */
+function drawWedge(e: Entity) {
+  if (!ctx) return;
+  const s = currentPos(e);
+  const len = num(e, 'length', 3);
+  const h = len * Math.tan((num(e, 'angle', 30) * Math.PI) / 180);
+  ctx.save();
+  ctx.translate(sx(s.x), sy(s.y));
+  ctx.rotate(-s.angle);
+  const L = len * cam.scale;
+  const H = h * cam.scale;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(L, 0);
+  ctx.lineTo(L, -H);
+  ctx.closePath();
+  ctx.fillStyle = e.style.fill;
+  ctx.fill();
+  ctx.strokeStyle = e.style.stroke;
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = '#94918A';
+  ctx.font = '11px sans-serif';
+  ctx.fillText(`${num(e, 'angle', 30)}° 可动`, sx(s.x) + 6, sy(s.y) - 6);
+}
+
+/** 定滑轮：轮 + 支架 + 两侧垂下的绳头；真正的等长约束由物理层实现 */
+function drawPulley(e: Entity) {
+  if (!ctx) return;
+  const r = num(e, 'radius', 0.35) * cam.scale;
+  const cx = sx(e.x);
+  const cy = sy(e.y);
+  ctx.strokeStyle = e.style.stroke;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r);
+  ctx.lineTo(cx, cy - r - 10);
+  ctx.moveTo(cx - r, cy);
+  ctx.lineTo(cx - r, cy + r * 1.6);
+  ctx.moveTo(cx + r, cy);
+  ctx.lineTo(cx + r, cy + r * 1.6);
+  ctx.stroke();
+  ctx.fillStyle = e.style.stroke;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+  ctx.fill();
+}
+
 function drawGround(e: Entity) {
   if (!ctx) return;
   const w = num(e, 'width', 18);
@@ -1340,6 +1392,7 @@ function draw() {
 
   for (const e of state.scene.entities) {
     if (e.type === 'efield') drawEField(e);
+    else if (e.type === 'pulley') drawPulley(e);
     else if (e.type === 'ground') drawGround(e);
     else if (e.type === 'incline') drawIncline(e);
     else if (e.type === 'belt') drawBelt(e);
@@ -1350,6 +1403,7 @@ function draw() {
   for (const e of state.scene.entities) {
     if (e.type === 'ring') drawRing(e);
     else if (e.type === 'arc') drawArc(e);
+    else if (e.type === 'wedge') drawWedge(e);
     else if (e.type === 'block') drawBlock(e);
     else if (e.type === 'ball') drawBall(e);
     else if (e.type === 'wall') drawWall(e);

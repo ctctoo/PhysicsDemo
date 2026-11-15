@@ -55,6 +55,8 @@ export const PARAM_SCHEMA: Record<EntityType, ParamField[]> = {
   bumper: BLUEPRINT_BY_TYPE.bumper.fields,
   pendulum: BLUEPRINT_BY_TYPE.pendulum.fields,
   efield: BLUEPRINT_BY_TYPE.efield.fields,
+  wedge: BLUEPRINT_BY_TYPE.wedge.fields,
+  pulley: BLUEPRINT_BY_TYPE.pulley.fields,
   track: [
     {
       key: 'friction',
@@ -312,4 +314,6 @@ export const ENTITY_LABEL: Record<EntityType, string> = {
   bumper: '弹性缓冲垫',
   pendulum: '单摆',
   efield: '电磁场',
+  wedge: '可动斜劈',
+  pulley: '定滑轮',
 };

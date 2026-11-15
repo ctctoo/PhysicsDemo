@@ -23,7 +23,9 @@ export type EntityType =
   | 'belt'
   | 'bumper'
   | 'pendulum'
-  | 'efield';
+  | 'efield'
+  | 'wedge'
+  | 'pulley';
 
 export interface Entity {
   id: string;

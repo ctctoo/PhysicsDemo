@@ -725,6 +725,12 @@ function findSpot(entity: Entity): { x: number; y: number } {
   if (entity.type === 'ground') return { x: 9, y: 1.6 };
   // 场区本来就该罩住其他组件，按"空位"摆放反而摆不进去
   if (entity.type === 'efield') return { x: 8.5, y: 6 };
+  // 斜劈左下角贴着地面顶面；滑轮挂在高处，两侧才有空间垂绳
+  if (entity.type === 'wedge') {
+    const g = state.scene.entities.find((e) => e.type === 'ground');
+    return { x: 6, y: g ? g.y : 1.6 };
+  }
+  if (entity.type === 'pulley') return { x: 9, y: 8.5 };
   const others = state.scene.entities.map((e) => entityBounds(e));
   const candidates: { x: number; y: number }[] = [];
   for (let y = 8.5; y >= 2; y -= 1.5) {
