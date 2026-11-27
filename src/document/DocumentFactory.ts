@@ -93,6 +93,9 @@ export function createBlankDocument(title = '未命名实验'): ExperimentDocume
       coordDraft: null,
     },
     runtime: emptyRuntime(scene),
+    lab: { rows: [], activeGroup: '第 1 组' },
+    annotations: [],
+    compare: null,
   };
 }
 
@@ -170,6 +173,17 @@ export function duplicateDocument(source: ExperimentDocument, title?: string): E
   copy.ui.status = '就绪';
   // 引用完整性：bodyStates 的键按新 ID 重映射（当前为空，保留给未来扩展）
   copy.simulation.bodyStates = remapStateKeys(copy.simulation.bodyStates, map);
+  // 数据表与讲解节点也要换新 ID；数据行里的 bodyId 同步重映射
+  copy.lab = {
+    activeGroup: copy.lab?.activeGroup || '第 1 组',
+    rows: (copy.lab?.rows ?? []).map((row) => ({
+      ...row,
+      id: uid('lab'),
+      bodyId: map.get(row.bodyId) ?? row.bodyId,
+    })),
+  };
+  copy.annotations = (copy.annotations ?? []).map((a) => ({ ...a, id: uid('step') }));
+  copy.compare = copy.compare ? JSON.parse(JSON.stringify(copy.compare)) : null;
   return copy;
 }
 

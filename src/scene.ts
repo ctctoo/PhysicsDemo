@@ -516,6 +516,7 @@ export function hitTest(scene: Scene, p: Vec2Model, tolerance = 0.18): Entity | 
   for (let pass = 0; pass < 2; pass += 1) {
     for (let i = scene.entities.length - 1; i >= 0; i -= 1) {
       const e = scene.entities[i];
+      if (e.hidden) continue;
       if (isAreaEntity(e) !== (pass === 1)) continue;
       if (hitEntity(e, p, tolerance)) return e;
     }
@@ -540,6 +541,7 @@ export function hitTestAtFrame(
   for (let pass = 0; pass < 2; pass += 1) {
     for (let i = scene.entities.length - 1; i >= 0; i -= 1) {
       const e = scene.entities[i];
+      if (e.hidden) continue;
       if (isAreaEntity(e) !== (pass === 1)) continue;
       /**
        * 单摆的摆球是组件内部刚体，帧里挂在 `${id}#bob`：

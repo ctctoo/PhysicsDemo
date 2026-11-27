@@ -26,6 +26,9 @@ import {
   renderRevision,
 } from '../store';
 import { startLoop } from '../loop';
+import AnnotationLayer from './AnnotationLayer.vue';
+import { registerStageRenderer, type StageRenderOptions } from '../render-registry';
+import { isPlayerMode } from '../player';
 import { drawCoordinateSystems, drawCoordDraft, hitCoordinate } from '../coordinate-layer';
 import type { CoordHandleKind } from '../coordinate-layer';
 import { basis, degrees, normalizeRotation, snapAngle } from '../coordinates';
@@ -58,6 +61,12 @@ const WORLD_H = 10;
 const GRID_SNAP = 0.5;
 /** 超过这个像素位移才算「拖动」：低于阈值的一次按下-抬起只是选择 */
 const DRAG_THRESHOLD = 3;
+
+/** 演示模式把画布上的标注字号整体放大；返回 CSS 像素值 */
+function fpx(base: number): number {
+  const scale = state.presentation.active ? state.presentation.fontScale : 1;
+  return Math.max(9, Math.round(base * scale));
+}
 /** 命中容差按屏幕像素计，缩放后手感一致（世界单位会随缩放变松/变紧） */
 const HIT_PX = 10;
 
@@ -343,8 +352,10 @@ function drawGrid() {
 
 function drawTracks() {
   if (!ctx) return;
-  const paths = resolvePaths(state.scene, state.smooth);
-  framePaths = paths.map((p) => p.points);
+  const all = resolvePaths(state.scene, state.smooth);
+  framePaths = all.map((p) => p.points);
+  const hidden = new Set(state.scene.entities.filter((e) => e.hidden).map((e) => e.id));
+  const paths = hidden.size ? all.filter((p) => !p.sourceIds.every((id) => hidden.has(id))) : all;
   ctx.strokeStyle = '#5F5E5A';
   ctx.lineWidth = Math.min(7, Math.max(2, 0.06 * cam.scale));
   ctx.lineJoin = 'round';
@@ -401,7 +412,7 @@ function drawRing(e: Entity) {
   ctx.setLineDash([]);
 
   ctx.fillStyle = '#94918A';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   ctx.fillText(`R=${r.toFixed(2)}m`, sx(e.x) + 6, sy(e.y) - 6);
 
   /**
@@ -425,7 +436,7 @@ function drawRing(e: Entity) {
   }
   if (!worst) return;
   const words = `过顶需 v ≥ √(gR) = ${vc.toFixed(2)} m/s，当前 ${worst.v.toFixed(2)} m/s`;
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   const tw = ctx.measureText(words).width + 10;
   const tx = sx(e.x) - tw / 2;
   const ty = sy(e.y + r) - 26;
@@ -488,7 +499,7 @@ function drawWedge(e: Entity) {
   ctx.stroke();
   ctx.restore();
   ctx.fillStyle = '#94918A';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   ctx.fillText(`${num(e, 'angle', 30)}° 可动`, sx(s.x) + 6, sy(s.y) - 6);
 }
 
@@ -547,7 +558,7 @@ function drawIncline(e: Entity) {
 
   // 斜边由 drawTracks 统一绘制（含接缝圆角），这里只画楔形填充与倾角标注
   ctx.fillStyle = '#94918A';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   const left = num(e, 'dir', 1) < 0;
   ctx.fillText(`${num(e, 'angle', 30)}° ${left ? '↙' : '↘'}`, sx(b.x) + (left ? 8 : -30), sy(b.y) - 6);
 }
@@ -671,7 +682,7 @@ function drawRope(e: Entity) {
   ctx.setLineDash([]);
   if (loose) {
     ctx.globalAlpha = 1;
-    ctx.font = '10px -apple-system, "PingFang SC", sans-serif';
+    ctx.font = `${fpx(10)}px -apple-system, "PingFang SC", sans-serif`;
     ctx.fillStyle = '#A9A69E';
     ctx.textAlign = 'center';
     const label = `松弛 ${slack.toFixed(2)} m`;
@@ -718,7 +729,7 @@ function drawBelt(e: Entity) {
   }
 
   ctx.fillStyle = '#94918A';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   ctx.fillText(`${speed.toFixed(1)} m/s`, sx(x1) + 4, sy(y) - 6);
 }
 
@@ -810,7 +821,7 @@ function drawBumper(e: Entity) {
 
   const eNow = num(e, 'restitution', 0.8);
   ctx.fillStyle = '#1D9E75';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   ctx.fillText(`e=${eNow.toFixed(2)}`, X + W + 6, Y + 12);
 }
 
@@ -849,7 +860,7 @@ function drawPendulum(e: Entity) {
   ctx.stroke();
 
   ctx.fillStyle = '#94918A';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   ctx.fillText(`L=${num(e, 'length', 1.2).toFixed(2)}m`, sx(pivot.x) + 8, sy(pivot.y) - 8);
 }
 
@@ -927,7 +938,7 @@ function drawEField(e: Entity) {
   }
 
   ctx.fillStyle = '#0891B2';
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   const bits: string[] = [];
   if (E > 0) bits.push(`E=${E.toFixed(0)} N/C`);
   if (B !== 0) bits.push(`B=${B.toFixed(2)} T ${B > 0 ? '⊙' : '⊗'}`);
@@ -964,7 +975,7 @@ function drawTrail() {
 function drawSelection() {
   if (!ctx || !state.selectedId) return;
   const e = state.scene.entities.find((x) => x.id === state.selectedId);
-  if (!e) return;
+  if (!e || e.hidden) return;
 
   if (e.type === 'track' && e.points) {
     for (let i = 0; i < e.points.length; i += 1) {
@@ -997,7 +1008,7 @@ function drawSelection() {
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = '#94918A';
-    ctx.font = '11px sans-serif';
+    ctx.font = `${fpx(11)}px sans-serif`;
     ctx.fillText('拖动改倾角', X + 8, Y + 16);
     return;
   }
@@ -1017,7 +1028,7 @@ function drawSelection() {
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#185FA5';
-      ctx.font = '10px sans-serif';
+      ctx.font = `${fpx(10)}px sans-serif`;
       ctx.fillText(label, X + 9, Y - 9);
     }
     return;
@@ -1136,7 +1147,7 @@ function drawImpacts() {
     }
     ctx.globalAlpha = Math.max(0, 1 - k * 1.3);
     ctx.fillStyle = '#8A4A12';
-    ctx.font = '11px sans-serif';
+    ctx.font = `${fpx(11)}px sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     ctx.fillText(p.text, X, Y - 16 - 10 * k);
@@ -1265,7 +1276,7 @@ function fbdArrow(
   ctx.fill();
 
   if (opts.label) {
-    ctx.font = '600 11px -apple-system, "PingFang SC", sans-serif';
+    ctx.font = `600 ${fpx(11)}px -apple-system, "PingFang SC", sans-serif`;
     ctx.textAlign = dx >= 0 ? 'left' : 'right';
     const tx = x2 + (dx >= 0 ? 6 : -6);
     const ty = y2 + (dy >= 0 ? 12 : -6);
@@ -1419,7 +1430,7 @@ function drawFBD(): void {
   // 合力公式注记
   if (fbd.view === 'net' && fbd.showLabels && fbd.showValues && ctx) {
     ctx.save();
-    ctx.font = '11px -apple-system, "PingFang SC", sans-serif';
+    ctx.font = `${fpx(11)}px -apple-system, "PingFang SC", sans-serif`;
     ctx.fillStyle = '#2c2c2a';
     ctx.textAlign = 'left';
     const text = `ΣF = ΣFᵢ = ${body.netMagnitude.toFixed(2)} N　a = ΣF/m = ${vlen(body.theoreticalAcceleration).toFixed(2)} m/s²`;
@@ -1441,16 +1452,16 @@ function drawEmptyHint() {
   ctx.textBaseline = 'middle';
 
   ctx.fillStyle = '#5F5E5A';
-  ctx.font = '600 15px sans-serif';
+  ctx.font = `600 ${fpx(15)}px sans-serif`;
   ctx.fillText('画布是空的，从这里开始', cx, cy - 46);
 
   ctx.fillStyle = '#8A877F';
-  ctx.font = '12px sans-serif';
+  ctx.font = `${fpx(12)}px sans-serif`;
   ctx.fillText('① 从左侧组件库把组件拖进来，搭出你的实验', cx, cy - 14);
   ctx.fillText('② 或点顶部「新建」，选一道课本例题模板，一键还原题目场景', cx, cy + 8);
 
   ctx.fillStyle = '#185FA5';
-  ctx.font = '12px sans-serif';
+  ctx.font = `${fpx(12)}px sans-serif`;
   ctx.fillText('按 ? 查看全部快捷键', cx, cy + 44);
   ctx.restore();
 }
@@ -1465,7 +1476,7 @@ function drawMultiSelection() {
   for (const id of state.selectedIds) {
     if (id === state.selectedId) continue;
     const e = state.scene.entities.find((x) => x.id === id);
-    if (!e) continue;
+    if (!e || e.hidden) continue;
     const b = entityBounds(e);
     // 只用 sx/sy 换算（与箭头绘制同口径）：缩放只改起点，不在这里二次乘 scale
     ctx.strokeRect(sx(b.minX), sy(b.maxY), sx(b.maxX) - sx(b.minX), sy(b.minY) - sy(b.maxY));
@@ -1513,7 +1524,7 @@ function drawMeasure() {
   const midX = (sx(a.x) + sx(b.x)) / 2;
   const midY = (sy(a.y) + sy(b.y)) / 2;
   const text = `${len.toFixed(2)} m · ${ang.toFixed(1)}°`;
-  ctx.font = '11px sans-serif';
+  ctx.font = `${fpx(11)}px sans-serif`;
   ctx.textAlign = 'center';
   const w = ctx.measureText(text).width + 10;
   ctx.fillStyle = 'rgba(255,255,255,0.94)';
@@ -1526,7 +1537,7 @@ function drawMeasure() {
   ctx.restore();
 }
 
-function draw() {
+function draw(opts: StageRenderOptions = {}) {
   const canvas = canvasRef.value;
   if (!canvas) return;
   if (!ctx) ctx = canvas.getContext('2d');
@@ -1534,14 +1545,17 @@ function draw() {
   const dpr = window.devicePixelRatio || 1;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cam.w, cam.h);
-  ctx.fillStyle = '#FCFBF8';
-  ctx.fillRect(0, 0, cam.w, cam.h);
+  if (!opts.transparent) {
+    ctx.fillStyle = '#FCFBF8';
+    ctx.fillRect(0, 0, cam.w, cam.h);
+  }
 
-  drawGrid();
+  if (!opts.clean) drawGrid();
 
-  if (state.scene.entities.length === 0) drawEmptyHint();
+  if (!opts.clean && state.scene.entities.length === 0) drawEmptyHint();
 
   for (const e of state.scene.entities) {
+    if (e.hidden) continue;
     if (e.type === 'efield') drawEField(e);
     else if (e.type === 'pulley') drawPulley(e);
     else if (e.type === 'ground') drawGround(e);
@@ -1552,6 +1566,7 @@ function draw() {
   drawTracks();
 
   for (const e of state.scene.entities) {
+    if (e.hidden) continue;
     if (e.type === 'ring') drawRing(e);
     else if (e.type === 'arc') drawArc(e);
     else if (e.type === 'wedge') drawWedge(e);
@@ -1562,6 +1577,7 @@ function draw() {
   }
 
   for (const e of state.scene.entities) {
+    if (e.hidden) continue;
     if (e.type === 'spring') drawSpring(e);
     else if (e.type === 'rope') drawRope(e);
     else if (e.type === 'pendulum') drawPendulum(e);
@@ -1573,24 +1589,28 @@ function draw() {
   if (state.coordDraft) drawCoordDraft(coordCtx, state.coordDraft);
 
   drawTrail();
-  if (!state.fbd.enabled) for (const e of state.scene.entities) drawVectors(e);
-  drawMultiSelection();
-  drawSelection();
-  drawMarquee();
+  if (!state.fbd.enabled) for (const e of state.scene.entities) if (!e.hidden) drawVectors(e);
+  if (!opts.clean) {
+    drawMultiSelection();
+    drawSelection();
+    drawMarquee();
+  }
   drawMeasure();
   drawFBD();
   drawImpacts();
   drawBodyFlashes();
-  drawSnapHint();
+  if (!opts.clean) drawSnapHint();
+
+  if (opts.clean) return;
 
   ctx.save();
   if (state.coordTool || state.coordDraft) {
     // 顶栏状态文字在窄屏会被 CSS 隐藏，工具提示必须画在画布上
     ctx.fillStyle = '#185FA5';
-    ctx.font = '12px sans-serif';
+    ctx.font = `${fpx(12)}px sans-serif`;
     ctx.fillText('坐标系工具 · 单击定原点，拖动定 X 轴方向 · Shift 吸附 15° · Esc 取消', 12, cam.h - 28);
     ctx.fillStyle = '#5F5E5A';
-    ctx.font = '11px sans-serif';
+    ctx.font = `${fpx(11)}px sans-serif`;
     ctx.fillText(
       state.coordDraft
         ? `原点已定 · 当前 X 轴 ${degrees(state.coordDraft.rotation).toFixed(1)}° · 松开确认`
@@ -1600,7 +1620,7 @@ function draw() {
     );
   } else {
     ctx.fillStyle = '#A9A69E';
-    ctx.font = '11px sans-serif';
+    ctx.font = `${fpx(11)}px sans-serif`;
     const tip = state.smooth ? '连接处：平滑过渡' : '连接处：保留折角';
     const mode = hasSimulation()
       ? '仿真已冻结 · 点击物体进行受力分析 · 重置后可编辑组件'
@@ -1616,6 +1636,8 @@ function draw() {
 
 function onWheel(ev: WheelEvent) {
   ev.preventDefault();
+  // 演示模式锁定镜头：批注使用屏幕坐标，缩放会让笔迹与物体错位
+  if ((state.presentation.active && state.presentation.locked) || isPlayerMode) return;
   const el = canvasRef.value;
   if (!el) return;
   const rect = el.getBoundingClientRect();
@@ -1869,6 +1891,18 @@ function cancelDrag(): void {
 function beginPointer(ev: PointerEvent) {
   const el = canvasRef.value;
   if (!el) return;
+
+  // 演示（锁定时）/ 只读播放器：只允许「点一下看受力」，不建立任何拖动会话
+  if ((state.presentation.active && state.presentation.locked) || isPlayerMode) {
+    if (ev.button !== 0) return;
+    const rect = el.getBoundingClientRect();
+    const p = toWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+    const hit = pick(p, HIT_PX, cam.scale);
+    if (hasSimulation()) inspectEntity(hit?.id ?? null);
+    else select(hit?.id ?? null);
+    return;
+  }
+
   pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
 
   // 第二根手指：放弃单指会话，改做双指缩放 + 平移
@@ -1965,6 +1999,7 @@ function beginPointer(ev: PointerEvent) {
    */
   for (let i = state.scene.entities.length - 1; i >= 0; i -= 1) {
     const e = state.scene.entities[i];
+    if (e.hidden || e.locked) continue;
     const end = hitLinkEnd(e, ev.clientX, ev.clientY);
     if (!end) continue;
     select(e.id);
@@ -1989,7 +2024,7 @@ function beginPointer(ev: PointerEvent) {
   }
 
   const selected = state.scene.entities.find((x) => x.id === state.selectedId);
-  if (selected) {
+  if (selected && !selected.locked) {
     const handle = hitHandle(selected, ev.clientX, ev.clientY);
     if (handle >= 0) {
       selectVertex(handle);
@@ -2038,6 +2073,10 @@ function beginPointer(ev: PointerEvent) {
   }
 
   select(hit.id);
+  if (hit.locked) {
+    state.status = `「${hit.name}」已锁定：解锁后可拖动或修改`;
+    return;
+  }
   /**
    * 蓝图型组件（半圆环 / V 形谷 / 粗糙段）与斜面没有 entity.points，
    * 但它们的开口两端就是画面上的「边缘」。整块拖动时把这些点登记为吸附锚点，
@@ -2562,7 +2601,7 @@ function onLostCapture(ev: PointerEvent) {
 
 function onDoubleClick(ev: MouseEvent) {
   const el = canvasRef.value;
-  if (!el || hasSimulation()) return;
+  if (!el || hasSimulation() || isPlayerMode || (state.presentation.active && state.presentation.locked)) return;
   const entity = state.scene.entities.find((x) => x.id === state.selectedId);
   if (!entity || entity.type !== 'track' || !entity.points || entity.points.length < 2) return;
 
@@ -2595,6 +2634,7 @@ function onDoubleClick(ev: MouseEvent) {
 
 onMounted(() => {
   resize();
+  registerStageRenderer((opts) => draw(opts));
   ro = new ResizeObserver(() => resize());
   if (host.value) ro.observe(host.value);
   canvasRef.value?.addEventListener('wheel', onWheel, { passive: false });
@@ -2602,6 +2642,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  registerStageRenderer(null);
   stopLoop?.();
   ro?.disconnect();
   // 过去只停了 rAF：反复挂载会把 wheel 监听一层层叠上去
@@ -2628,6 +2669,7 @@ onBeforeUnmount(() => {
       @contextmenu.prevent
       @dblclick="onDoubleClick"
     ></canvas>
+    <AnnotationLayer v-if="state.presentation.active" />
     <button class="fit measure-btn" :class="{ on: state.measureTool }" :title="measureTitle" @click="toggleMeasure">
       标尺
     </button>
@@ -2663,6 +2705,7 @@ canvas:focus-visible {
   position: absolute;
   right: 12px;
   bottom: 12px;
+  z-index: 8;
   height: 24px;
   padding: 0 10px;
   font-size: 11px;

@@ -168,8 +168,21 @@ function setTransform(key: 'x' | 'y' | 'rotation', raw: string) {
  * 让"这个端点到底接到哪儿了"在面板上一目了然：
  * 已接到刚体 / 已接到固定面 / 已固定在该点 / 自动吸附（附近有物体会被接住）。
  */
-const linkStatus = computed(() => {
+/** 弹簧测力计读数：弹簧/绳的当前张力与形变量，直接取当前帧的连接状态 */
+const gauge = computed(() => {
   const e = entity.value;
+  if (!e || (e.type !== 'spring' && e.type !== 'rope')) return null;
+  const link = state.frame?.links?.[e.id];
+  if (!link) return null;
+  return {
+    force: Math.abs(link.force),
+    extension: link.extension,
+    slack: link.slack,
+    range: 50,
+  };
+});
+
+const linkStatus = computed(() => {  const e = entity.value;
   if (!e || (e.type !== 'spring' && e.type !== 'rope')) return null;
   const view = state.linkViews[e.id];
   const explicit = hasExplicitEnds(e);
@@ -448,6 +461,19 @@ const collisionTable = computed(() => {
         B 端：{{ linkStatus.b }}
       </div>
 
+      <div v-if="gauge" class="gauge">
+        <div class="gauge-head">
+          <span>测力计读数</span>
+          <b>{{ gauge.force.toFixed(2) }} N</b>
+        </div>
+        <div class="gauge-bar"><i :style="{ width: `${Math.min(100, (gauge.force / gauge.range) * 100)}%` }"></i></div>
+        <div class="gauge-foot">
+          <span>形变 {{ (gauge.extension * 100).toFixed(1) }} cm</span>
+          <span v-if="gauge.slack > 1e-4">松弛 {{ gauge.slack.toFixed(3) }} m</span>
+          <span v-else>已绷紧</span>
+        </div>
+      </div>
+
       <div v-if="ringHint" class="note ring-note">{{ ringHint }}</div>
       <button
         v-if="ringCritical && !ringCritical.outer && ringCritical.ballId"
@@ -670,6 +696,44 @@ const collisionTable = computed(() => {
 .link-note {
   padding-top: 10px;
   line-height: 1.7;
+}
+
+.gauge {
+  margin: 8px 12px 4px;
+  padding: 9px 10px;
+  border: 0.5px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+}
+
+.gauge-head,
+.gauge-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.gauge-head b {
+  font-size: 14px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge-bar {
+  height: 6px;
+  margin: 6px 0;
+  border-radius: 999px;
+  background: #e7e4da;
+  overflow: hidden;
+}
+
+.gauge-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #0f6e56, #b45309);
+  transition: width 0.1s linear;
 }
 
 .quick {

@@ -37,6 +37,10 @@ export interface Entity {
   points?: Vec2Model[];
   params: Record<string, number | string | boolean>;
   style: { fill: string; stroke: string };
+  /** 锁定后不可拖动/删除/改参数，但仍参与物理与受力分析 */
+  locked?: boolean;
+  /** 隐藏只影响渲染与命中，仍参与物理（面板会注明） */
+  hidden?: boolean;
 }
 
 export interface SceneWorld {

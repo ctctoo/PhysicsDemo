@@ -6,6 +6,8 @@ release/
 release-stale/
 release-win/
 win-dist/
+dist-win/
+_pkg/
 out/
 out2/
 .electron-dist/
@@ -20,3 +22,8 @@ build/*
 .DS_Store
 *.local
 .codebuddy/
+
+# Playwright
+test-results/
+playwright-report/
+blob-report/

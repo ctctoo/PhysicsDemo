@@ -6,6 +6,7 @@ import { FORCE_META, vlen } from './physics-state';
 import type { AppliedForce, PhysicsBody, PhysicsSnapshot } from './physics-state';
 import { ENTITY_LABEL } from './params';
 import type { Entity } from './types';
+import type { LabRow } from './document/ExperimentDocument';
 
 export function safeFileName(name: string): string {
   const cleaned = (name || 'PhysicsDemo').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim();
@@ -48,6 +49,10 @@ export interface ReportInput {
   body: PhysicsBody | null;
   series: Series[];
   snapshotPng: string | null;
+  /** 实验数据表（可选）：有数据时报告多一节「数据记录」 */
+  labRows?: readonly LabRow[];
+  /** 学生信息（可选），用于打印后手写或课前填好 */
+  student?: { school?: string; className?: string; name?: string };
 }
 
 function esc(value: unknown): string {
@@ -112,8 +117,21 @@ function entityRows(entities: readonly Entity[]): string {
     .join('');
 }
 
-function forceRows(forces: readonly AppliedForce[]): string {
-  if (!forces.length) return '<tr><td colspan="6" class="empty">当前时刻该物体没有受力记录</td></tr>';
+function labTable(rows: readonly LabRow[]): string {
+  if (!rows.length) return '<p class="empty">本实验还没有记录数据。在时间轴上打开「数据」抽屉，点「记录当前帧」。</p>';
+  const body = rows
+    .map(
+      (r, i) => `<tr><td>${i + 1}</td><td>${esc(r.group)}</td><td>${fmt(r.t, 3)}</td><td>${esc(r.bodyName)}</td>
+      <td>${fmt(r.v, 3)}</td><td>${fmt(r.a, 3)}</td><td>${fmt(r.x, 3)}</td><td>${fmt(r.y, 3)}</td>
+      <td>${fmt(r.e, 3)}</td><td>${fmt(Math.hypot(r.px, r.py), 3)}</td><td>${fmt(r.netF, 3)}</td><td>${esc(r.note)}</td></tr>`
+    )
+    .join('');
+  return `<table class="lab"><thead><tr><th>#</th><th>组别</th><th>t / s</th><th>物体</th><th>v / m·s⁻¹</th><th>a / m·s⁻²</th>
+    <th>x / m</th><th>y / m</th><th>E / J</th><th>p / kg·m·s⁻¹</th><th>ΣF / N</th><th>备注</th></tr></thead>
+    <tbody>${body}</tbody></table>`;
+}
+
+function forceRows(forces: readonly AppliedForce[]): string {  if (!forces.length) return '<tr><td colspan="6" class="empty">当前时刻该物体没有受力记录</td></tr>';
   return forces
     .map(
       (f) => `<tr>
@@ -137,6 +155,10 @@ export function buildReportHtml(d: ReportInput): string {
     ? 0.5 * body.mass * vlen(body.velocity) ** 2 + body.mass * d.gravity * body.position.y
     : null;
   const chartHtml = d.series.length ? d.series.map(sparkline).join('') : '<p class="empty">选中物体后可记录曲线</p>';
+  const labHtml = labTable(d.labRows ?? []);
+  const studentLine = d.student
+    ? [d.student.school, d.student.className, d.student.name].filter(Boolean).map(esc).join(' · ')
+    : '';
   const png = d.snapshotPng
     ? `<figure class="stage"><img src="${d.snapshotPng}" alt="实验画布截图"/><figcaption>导出时刻的画布（含受力矢量与轨迹）</figcaption></figure>`
     : '<p class="empty">画布截图不可用</p>';
@@ -162,11 +184,17 @@ export function buildReportHtml(d: ReportInput): string {
   .stage img{max-width:100%;border:1px solid #E5E2D9;border-radius:8px}
   figcaption{font-size:12px;color:#5F5E5A;margin-top:6px}
   .empty{color:#8A877F;font-size:13px}
+  .lab{font-size:11px}
+  .lab th,.lab td{padding:4px 6px;white-space:nowrap}
+  .conclusion .line{height:28px;border-bottom:1px solid #D8D5CC;margin-top:6px}
   footer{margin-top:36px;padding-top:12px;border-top:1px solid #E5E2D9;color:#8A877F;font-size:12px}
-  @media print{body{padding:0}.wrap{max-width:none}h2{break-after:avoid}.chart,figure,table{break-inside:avoid}}
+  @page{size:A4;margin:14mm}
+  @media print{body{padding:0;font-size:11px}.wrap{max-width:none}h1{font-size:20px}h2{font-size:14px;margin:18px 0 8px}
+    .chart,figure,table{break-inside:avoid}.lab{font-size:9.5px}
+    thead{display:table-header-group}footer{position:static}}
 </style></head><body><div class="wrap">
 <h1>${esc(d.title)}</h1>
-<div class="sub">实验「${esc(d.experiment)}」 · 生成于 ${esc(d.generatedAt)} · 数据取自同一帧物理快照</div>
+<div class="sub">实验「${esc(d.experiment)}」 · 生成于 ${esc(d.generatedAt)} · 数据取自同一帧物理快照${studentLine ? ` · ${studentLine}` : ''}</div>
 
 <h2>1 · 实验设置</h2>
 <div class="kv">
@@ -192,11 +220,20 @@ ${body ? `<div class="kv">
 <table><thead><tr><th>力</th><th>符号</th><th>大小 (N)</th><th>方向</th><th>分量 (N)</th><th>来源</th></tr></thead>
 <tbody>${forceRows(forces)}</tbody></table>
 
-<h2>4 · 过程曲线</h2>
+<h2>4 · 实验数据</h2>
+${labHtml}
+
+<h2>5 · 过程曲线</h2>
 ${chartHtml}
 
-<h2>5 · 画布快照</h2>
+<h2>6 · 画布快照</h2>
 ${png}
+
+<h2>7 · 结论</h2>
+<div class="conclusion">
+  <p class="empty">（在此写下实验结论、误差分析与改进方案；打印后也可手写）</p>
+  <div class="line"></div><div class="line"></div><div class="line"></div><div class="line"></div>
+</div>
 
 <footer>PhysicsDemo · 报告中的受力、运动量与曲线均由物理引擎快照产生，未做插值或重算。可用浏览器「打印 → 另存为 PDF」归档。</footer>
 </div></body></html>`;

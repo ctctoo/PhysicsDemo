@@ -6,7 +6,7 @@
  * 因此仿真时刻、末帧与 t=0 关键场景都不再写入持久化载荷。
  */
 import { deepClone } from '../document/DocumentFactory';
-import type { ExperimentDocument, SaveReason } from '../document/ExperimentDocument';
+import type { ExperimentDocument, SaveReason, LabRow, StepAnnotation, CompareConfig } from '../document/ExperimentDocument';
 import type { FbdSettings, LinkViewData, PhysicsSnapshot } from '../physics-state';
 import type { BodyState, Scene, SceneMode, Vec2Model } from '../types';
 
@@ -51,6 +51,10 @@ export interface RuntimeSnapshot {
   coordTool: boolean;
   coordDraft: { origin: Vec2Model; rotation: number; moved: boolean } | null;
   viewport: RuntimeViewport;
+  labRows: LabRow[];
+  labGroup: string;
+  annotations: StepAnnotation[];
+  compare: CompareConfig | null;
 }
 
 /** 把当前运行时写回文档（不改动 revision / updatedAt，交给 Repository 与 AutoSaveManager） */
@@ -95,9 +99,11 @@ export function captureToDocument(doc: ExperimentDocument, rt: RuntimeSnapshot):
     coordTool: false,
     coordDraft: null,
   };
+  next.lab = { rows: deepClone(rt.labRows), activeGroup: rt.labGroup };
+  next.annotations = deepClone(rt.annotations);
+  next.compare = rt.compare ? deepClone(rt.compare) : null;
   next.runtime = {
-    baseline: deepClone(rt.baseline),
-    // 以下运行态字段加载时本来就不读：保持中性值，避免把整份 t=0 场景、步号、
+    baseline: deepClone(rt.baseline),    // 以下运行态字段加载时本来就不读：保持中性值，避免把整份 t=0 场景、步号、
     // 轨迹和末帧一起写进每次自动保存 / 检查点（旧文件仍可正常读取）。
     simulationScene: null,
     engineIndex: 0,
@@ -158,6 +164,10 @@ export function documentToRuntime(doc: ExperimentDocument): RuntimeSnapshot {
       px: doc.viewport.offsetX,
       py: doc.viewport.offsetY,
     },
+    labRows: deepClone(doc.lab?.rows ?? []),
+    labGroup: doc.lab?.activeGroup || '第 1 组',
+    annotations: deepClone(doc.annotations ?? []),
+    compare: doc.compare ? deepClone(doc.compare) : null,
   };
 }
 

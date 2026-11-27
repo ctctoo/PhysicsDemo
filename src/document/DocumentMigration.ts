@@ -40,6 +40,75 @@ function sanitizeParams(input: unknown): Record<string, number | string | boolea
   return out;
 }
 
+/** 数据表：只保留标量，行数与文字长度设上限，避免恶意/损坏文件撑爆内存 */
+function sanitizeLab(input: unknown): ExperimentDocument['lab'] {
+  const raw = asRecord(input);
+  const activeGroup = typeof raw.activeGroup === 'string' && raw.activeGroup ? raw.activeGroup.slice(0, 40) : '第 1 组';
+  const rowsRaw = Array.isArray(raw.rows) ? raw.rows.slice(0, 2000) : [];
+  const rows = rowsRaw.flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const id = typeof item.id === 'string' && item.id ? item.id : `lab-${Math.random().toString(36).slice(2, 9)}`;
+    const num = (key: string): number => (isFiniteNumber(item[key]) ? (item[key] as number) : 0);
+    return [{
+      id,
+      group: typeof item.group === 'string' && item.group ? item.group.slice(0, 40) : activeGroup,
+      t: Math.max(0, num('t')),
+      bodyId: typeof item.bodyId === 'string' ? item.bodyId : '',
+      bodyName: typeof item.bodyName === 'string' ? item.bodyName.slice(0, 60) : '',
+      v: num('v'),
+      a: num('a'),
+      x: num('x'),
+      y: num('y'),
+      e: num('e'),
+      px: num('px'),
+      py: num('py'),
+      netF: num('netF'),
+      note: typeof item.note === 'string' ? item.note.slice(0, 200) : '',
+    }];
+  });
+  return { rows, activeGroup };
+}
+
+function sanitizeAnnotations(input: unknown): NonNullable<ExperimentDocument['annotations']> {
+  if (!Array.isArray(input)) return [];
+  return input.slice(0, 200).flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const t = isFiniteNumber(item.t) ? Math.max(0, item.t) : -1;
+    if (t < 0) return [];
+    const camera = isRecord(item.camera) && isFiniteNumber(item.camera.zoom) && isFiniteNumber(item.camera.px) && isFiniteNumber(item.camera.py)
+      ? { zoom: Math.min(4, Math.max(0.35, item.camera.zoom)), px: item.camera.px, py: item.camera.py }
+      : undefined;
+    return [{
+      id: typeof item.id === 'string' && item.id ? item.id : `step-${Math.random().toString(36).slice(2, 9)}`,
+      t,
+      title: typeof item.title === 'string' ? item.title.slice(0, 80) : '讲解点',
+      text: typeof item.text === 'string' ? item.text.slice(0, 600) : '',
+      pause: typeof item.pause === 'boolean' ? item.pause : true,
+      camera,
+    }];
+  });
+}
+
+function sanitizeCompare(input: unknown): ExperimentDocument['compare'] {
+  if (!isRecord(input)) return null;
+  const patch = (value: unknown): Record<string, Record<string, number | string | boolean>> => {
+    const out: Record<string, Record<string, number | string | boolean>> = {};
+    if (!isRecord(value)) return out;
+    for (const [entityId, params] of Object.entries(value)) {
+      if (!isRecord(params)) continue;
+      const clean: Record<string, number | string | boolean> = {};
+      for (const [key, v] of Object.entries(params)) {
+        if (typeof v === 'number' && Number.isFinite(v)) clean[key] = v;
+        else if (typeof v === 'string') clean[key] = v.slice(0, 120);
+        else if (typeof v === 'boolean') clean[key] = v;
+      }
+      out[entityId.slice(0, 80)] = clean;
+    }
+    return out;
+  };
+  return { a: patch(input.a), b: patch(input.b) };
+}
+
 function sanitizePoints(input: unknown): Vec2Model[] | null {
   if (!Array.isArray(input)) return null;
   const out: Vec2Model[] = [];
@@ -267,6 +336,9 @@ export function normalizeDocument(input: ExperimentDocument): ExperimentDocument
     scrubbing: false,
     running: false,
   };
+  doc.lab = sanitizeLab(doc.lab);
+  doc.annotations = sanitizeAnnotations(doc.annotations);
+  doc.compare = sanitizeCompare(doc.compare);
   return doc;
 }
 

@@ -9,6 +9,7 @@ import type { PhysicsBody } from './physics-state';
 import { buildReportHtml, csvText, safeFileName } from './report-core';
 import type { Series } from './report-core';
 import { recordedFrames, selectedBody, state } from './store';
+import { renderStage } from './render-registry';
 
 export { safeFileName };
 
@@ -51,19 +52,75 @@ export function stageCanvas(): HTMLCanvasElement | null {
 }
 
 export function exportStagePng(filename: string): void {
-  const canvas = stageCanvas();
-  if (!canvas) {
-    state.status = '画布尚未就绪，无法导出截图';
-    return;
-  }
-  canvas.toBlob((blob) => {
+  void stagePngBlob().then((blob) => {
     if (!blob) {
-      state.status = '截图导出失败';
+      state.status = '画布尚未就绪，无法导出截图';
       return;
     }
     downloadBlob(blob, filename);
     state.status = '已导出画布截图';
-  }, 'image/png');
+  });
+}
+
+export interface StageImageOptions {
+  /** 透明底：用于 PPT / 学案叠放 */
+  transparent?: boolean;
+  /** 带上课堂批注（演示模式下才有） */
+  annotations?: boolean;
+}
+
+/**
+ * 把当前画布导出成 PNG。
+ * 同步重绘一次（去掉选中框、网格等编辑装饰），再叠加批注层；完成后恢复原画面。
+ */
+export async function stagePngBlob(opts: StageImageOptions = {}): Promise<Blob | null> {
+  const main = stageCanvas();
+  if (!main) return null;
+  renderStage({ transparent: opts.transparent, clean: true });
+  const out = document.createElement('canvas');
+  out.width = main.width;
+  out.height = main.height;
+  const ctx = out.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(main, 0, 0);
+  if (opts.annotations !== false) {
+    const ink = document.querySelector<HTMLCanvasElement>('canvas[data-annotation]');
+    if (ink) ctx.drawImage(ink, 0, 0, out.width, out.height);
+  }
+  const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, 'image/png'));
+  // 恢复屏幕画面：导出只是临时重绘，不改变用户看到的帧
+  renderStage({});
+  return blob;
+}
+
+/** 复制当前画面到剪贴板；不支持 ClipboardItem 时降级为下载 */
+export async function copyStagePng(opts: StageImageOptions = {}): Promise<void> {
+  const blob = await stagePngBlob(opts);
+  if (!blob) {
+    state.status = '画布尚未就绪，无法复制';
+    return;
+  }
+  try {
+    const ClipboardItemCtor = (window as unknown as { ClipboardItem?: typeof ClipboardItem }).ClipboardItem;
+    if (!navigator.clipboard?.write || !ClipboardItemCtor) throw new Error('clipboard unsupported');
+    await navigator.clipboard.write([new ClipboardItemCtor({ 'image/png': blob })]);
+    state.status = '已复制画面，可直接粘贴到 PPT / Word';
+  } catch {
+    downloadBlob(blob, `${safeFileName(state.scene.meta.name)}-画面.png`);
+    state.status = '当前环境不支持剪贴板图片，已改为下载 PNG';
+  }
+}
+
+/** 导出透明底 PNG，专用于课件叠放 */
+export function exportTransparentPng(filename: string): void {
+  void stagePngBlob({ transparent: true }).then((blob) => {
+    if (!blob) {
+      state.status = '画布尚未就绪，无法导出';
+      return;
+    }
+    downloadBlob(blob, filename);
+    state.status = '已导出透明底画布';
+  });
 }
 
 /* ---------------- 实验报告 ---------------- */
@@ -125,6 +182,7 @@ export function exportCurrentReport(): void {
     body,
     series: id ? collectSeries(id) : [],
     snapshotPng,
+    labRows: state.labRows,
   });
   downloadText(html, `${name}-实验报告.html`, 'text/html;charset=utf-8');
   state.status = '已导出实验报告';

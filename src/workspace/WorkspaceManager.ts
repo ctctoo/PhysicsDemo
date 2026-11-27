@@ -11,7 +11,7 @@
 import { watch } from 'vue';
 import { abortPendingEdit, isRestoring, renameScene, setWorkspaceHooks, state } from '../store';
 import { deepClone, newDocumentId } from '../document/DocumentFactory';
-import { documentToBlob, safeFileName } from '../document/DocumentSerializer';
+import { documentToBlob, safeFileName, serializeDocument } from '../document/DocumentSerializer';
 import type {
   DocumentMetadata,
   ExperimentDocument,
@@ -38,6 +38,27 @@ import {
 } from './TabManager';
 import { loadAutoSave, loadSession, persistAutoSave, saveSession } from './WorkspaceSession';
 import { TEMPLATE_BY_ID } from '../templates';
+import { fileMtime, pickOpenFile, revealFile, saveFileAs, saveFileTo, type OpenedFile } from '../platform/desktop';
+
+const FILE_LINK_KEY = 'physicsdemo-file-links';
+
+function readFileLinks(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(FILE_LINK_KEY);
+    const value = raw ? (JSON.parse(raw) as unknown) : null;
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeFileLinks(links: Record<string, string>): void {
+  try {
+    localStorage.setItem(FILE_LINK_KEY, JSON.stringify(links));
+  } catch {
+    /* 本地存储不可用时只是丢「文件绑定」，不影响实验本身 */
+  }
+}
 
 function downloadBlob(name: string, blob: Blob): void {
   if (typeof document === 'undefined') return;
@@ -510,6 +531,110 @@ export class WorkspaceManager {
   }
 
   /** 导入 = 一定在新标签打开，绝不覆盖当前标签 */
+  /* ---------------- 真实文件 ---------------- */
+
+  filePathOf(docId: string | null | undefined): string {
+    if (!docId) return '';
+    return readFileLinks()[docId] ?? '';
+  }
+
+  private bindFile(docId: string, path: string): void {
+    if (!path) return;
+    const links = readFileLinks();
+    links[docId] = path;
+    writeFileLinks(links);
+  }
+
+  private unbindFile(docId: string): void {
+    const links = readFileLinks();
+    if (!(docId in links)) return;
+    delete links[docId];
+    writeFileLinks(links);
+  }
+
+  /** 从磁盘文本打开：作为新标签；同一路径已打开时直接切过去 */
+  async openFromText(text: string, path = ''): Promise<void> {
+    try {
+      if (path) {
+        const existing = this.view.tabs.find((t) => this.filePathOf(t.documentId) === path);
+        if (existing) {
+          await this.activate(existing.documentId);
+          this.view.notice = `已切换到「${existing.title}」`;
+          return;
+        }
+      }
+      const doc = await this.repository.import({ name: path.split(/[\\/]/).pop() || '导入的实验', text: async () => text });
+      this.documents.set(doc);
+      await this.documents.persist(doc, 'manual');
+      addTab(this.view, this.makeTab(doc));
+      this.bindFile(doc.id, path);
+      await this.activate(doc.id);
+      this.view.notice = path ? `已打开 ${path}` : `已在新标签中打开「${doc.title}」`;
+    } catch (err) {
+      this.view.notice = `打开失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  /** 打开文件对话框并进入工作区 */
+  async openFileDialog(): Promise<void> {
+    this.view.fileMenuOpen = false;
+    const file: OpenedFile | null = await pickOpenFile();
+    if (!file) return;
+    await this.openFromText(file.text, file.path);
+  }
+
+  /** 保存到磁盘：有绑定路径直接写回，否则弹另存为 */
+  async saveToFile(): Promise<void> {
+    const doc = this.captureActive();
+    if (!doc) return;
+    const path = this.filePathOf(doc.id);
+    if (!path) {
+      await this.saveAsFile();
+      return;
+    }
+    // 外部修改检测：文件被别的程序改过时先提示，不静默覆盖
+    const mtime = await fileMtime(path);
+    if (mtime && doc.updatedAt && mtime > doc.updatedAt + 2000) {
+      const overwrite = window.confirm('磁盘上的文件比当前编辑更新（可能被其他程序修改）。仍要覆盖吗？');
+      if (!overwrite) return;
+    }
+    const saved = await saveFileTo(path, serializeDocument(doc));
+    if (!saved) return;
+    this.view.notice = `已保存到 ${path}`;
+  }
+
+  /** 另存为：写一个新文件并把它绑定为当前实验的文件 */
+  async saveAsFile(): Promise<void> {
+    const doc = this.captureActive();
+    if (!doc) return;
+    const saved = await saveFileAs(serializeDocument(doc), safeFileName(doc.title));
+    if (!saved) return;
+    if (saved.path) this.bindFile(doc.id, saved.path);
+    this.view.notice = saved.path ? `已另存为 ${saved.path}` : '已导出到下载目录';
+  }
+
+  /** Ctrl+S：先落工作区，再（若有绑定文件）写回磁盘 */
+  async saveEverywhere(): Promise<void> {
+    await this.saveCurrent();
+    const doc = this.captureActive();
+    if (!doc) return;
+    if (!this.filePathOf(doc.id)) return;
+    await this.saveToFile();
+  }
+
+  /** 在文件管理器中定位；没有绑定文件时给出可执行的下一步 */
+  locateActiveFile(): void {
+    const doc = this.captureActive();
+    const path = this.filePathOf(doc?.id);
+    if (!doc || !path) {
+      this.view.notice = '当前实验保存在本地工作区，尚未绑定磁盘文件；可用「另存为文件」导出后再定位。';
+      return;
+    }
+    void revealFile(path).then((ok) => {
+      if (!ok) this.view.notice = `无法定位文件：${path}`;
+    });
+  }
+
   async importFile(file: ImportSource): Promise<void> {
     try {
       const doc = await this.repository.import(file);
@@ -562,7 +687,8 @@ export class WorkspaceManager {
       return false;
     }
     await this.refreshRecent();
-    this.view.notice = '已删除实验文件（其它标签不受影响）';
+    this.unbindFile(id);
+    this.view.notice = '已从工作区删除实验（已另存到磁盘的文件不受影响）';
     return true;
   }
 

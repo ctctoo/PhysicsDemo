@@ -178,3 +178,65 @@ body {
     grid-template-columns: 120px minmax(240px, 1fr) 220px;
   }
 }
+
+/* ---------------- 窄屏 / 平板 ----------------
+ * 画布永远占满；组件库与属性面板变成左右抽屉，由顶栏「组件 / 属性」按钮开合。
+ * 触控目标统一放大到 38-44px，避免 iPad 上点不中 26px 的小按钮。
+ */
+@media (max-width: 900px) {
+  .app-body {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .app-body > .palette,
+  .app-body > .inspector {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 25;
+    width: min(78vw, 320px);
+    transition: transform 0.18s ease;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+  }
+
+  .app-body > .palette {
+    left: 0;
+    transform: translateX(-105%);
+  }
+
+  .app-body > .inspector {
+    right: 0;
+    transform: translateX(105%);
+  }
+
+  .app-body.show-palette > .palette,
+  .app-body.show-inspector > .inspector {
+    transform: translateX(0);
+  }
+
+  .btn,
+  .tbtn {
+    min-height: 34px;
+  }
+
+  .field-row input[type='number'],
+  .field-row input[type='text'],
+  .field-row select {
+    height: 32px;
+  }
+}
+
+/* 只读播放器：隐藏一切编辑入口，只保留播放、时间轴与受力 */
+.app.player .data-btn,
+.app.player .ann-add,
+.app.player .measure-btn {
+  display: none !important;
+}
+.app.player .ann-mark {
+  display: none;
+}
+.app.presenting .data-btn,
+.app.presenting .ann-add {
+  display: none;
+}

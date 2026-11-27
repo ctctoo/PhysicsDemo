@@ -3,7 +3,7 @@ productName: PhysicsDemo
 copyright: Copyright © 2026 PhysicsDemo
 
 directories:
-  output: win-dist
+  output: dist-win
   buildResources: build
 
 # 复用本地已解压的 Electron 运行时，避免每次打包都重新下载/解压
@@ -16,6 +16,12 @@ files:
 
 asar: true
 compression: maximum
+
+fileAssociations:
+  - ext: physdemo
+    name: PhysicsDemo 实验
+    description: PhysicsDemo 实验文件
+    role: Editor
 
 win:
   target:

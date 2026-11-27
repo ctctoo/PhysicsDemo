@@ -14,7 +14,7 @@
 import type { BodyState, Scene, SceneMode, Vec2Model } from '../types';
 import type { FbdSettings, LinkViewData, PhysicsSnapshot } from '../physics-state';
 
-export const DOCUMENT_SCHEMA_VERSION = 2;
+export const DOCUMENT_SCHEMA_VERSION = 3;
 export const DOCUMENT_FORMAT = 'physdemo';
 export const DOCUMENT_EXTENSION = 'physdemo';
 
@@ -81,6 +81,56 @@ export interface DocumentUi {
   coordDraft: { origin: Vec2Model; rotation: number; moved: boolean } | null;
 }
 
+/** 一行实验数据：全部来自同一帧快照，不在表格层重算 */
+export interface LabRow {
+  id: string;
+  group: string;
+  t: number;
+  bodyId: string;
+  bodyName: string;
+  v: number;
+  a: number;
+  x: number;
+  y: number;
+  /** 机械能 E = ½mv² + mgy（与曲线、时间轴同一口径） */
+  e: number;
+  /** 动量分量 p = m·v */
+  px: number;
+  py: number;
+  /** 合力大小 */
+  netF: number;
+  note: string;
+}
+
+export interface DocumentLab {
+  rows: LabRow[];
+  activeGroup: string;
+}
+
+/** 讲解节点可选的镜头预设（与运行时 viewport 同口径） */
+export interface StepCamera {
+  zoom: number;
+  px: number;
+  py: number;
+}
+
+/** 时间轴讲解节点：只影响播放控制，不参与物理 */
+export interface StepAnnotation {
+  id: string;
+  t: number;
+  title: string;
+  text: string;
+  /** 到达该时刻是否自动暂停 */
+  pause: boolean;
+  camera?: StepCamera;
+}
+
+/** A/B 参数对照：参数补丁按实体 id 保存，缺失实体时忽略 */
+export interface CompareConfig {
+  a: Record<string, Record<string, number | string | boolean>>;
+  b: Record<string, Record<string, number | string | boolean>>;
+}
+
 /** 按文档维护的运行时恢复数据；打开时只使用 baseline / 历史 / 显示配置 */
 export interface DocumentRuntime {
   /** 重置基线（reset() 回到它） */
@@ -124,6 +174,13 @@ export interface ExperimentDocument {
   display: DocumentDisplay;
   ui: DocumentUi;
   runtime: DocumentRuntime;
+
+  /** 实验数据表（schema v3 可选；旧文件缺失视为空） */
+  lab?: DocumentLab;
+  /** 时间轴讲解节点（schema v3 可选；旧文件缺失视为空） */
+  annotations?: StepAnnotation[];
+  /** A/B 参数对照（schema v3 可选） */
+  compare?: CompareConfig | null;
 }
 
 export interface DocumentMetadata {

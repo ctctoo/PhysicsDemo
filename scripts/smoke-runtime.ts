@@ -163,7 +163,7 @@ const codeBetween = (from: string, to: string): string => {
 };
 const withoutComments = (s: string): string =>
   s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-const fbdCode = codeBetween('function fbdArrow', 'function draw()');
+const fbdCode = codeBetween('function fbdArrow', 'function draw(');
 const vecCode = codeBetween('function drawVectors', 'function drawTrail');
 assert(fbdCode.length > 0 && !withoutComments(fbdCode).includes('cam.scale'), '受力箭头绘制路径不引用 cam.scale');
 assert(vecCode.length > 0 && !withoutComments(vecCode).includes('cam.scale'), '速度箭头绘制路径不引用 cam.scale');

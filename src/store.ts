@@ -1,7 +1,7 @@
 import { markRaw, reactive } from 'vue';
 import { PhysicsEngine } from './physics';
 import { SnapshotTimeline } from './snapshot';
-import { bodyStatesOf, defaultFbdSettings, linkViewsOf } from './physics-state';
+import { bodyStatesOf, defaultFbdSettings, linkViewsOf, vlen } from './physics-state';
 import type { FbdSettings, ImpactEvent, LinkViewData, PhysicsBody, PhysicsSnapshot } from './physics-state';
 import { clone, createDefaultScene, createEntity, endBodyId, entityBounds, hasExplicitEnds, hitTestAtFrame, linkEnds, moveEntityBy, syncLinkGeometry, uid } from './scene';
 import { clampParam } from './params';
@@ -9,7 +9,7 @@ import { createCoordinateSystem, normalizeRotation, snapAngle } from './coordina
 import type { CoordinateSystem } from './coordinates';
 import type { BodyState, Entity, EntityType, Scene, SceneMode, Vec2Model } from './types';
 import { deepClone } from './document/DocumentFactory';
-import type { SaveReason } from './document/ExperimentDocument';
+import type { SaveReason, LabRow, StepAnnotation, CompareConfig } from './document/ExperimentDocument';
 import type { RuntimeSnapshot } from './simulation/SimulationSnapshot';
 
 export const engine = new PhysicsEngine();
@@ -60,6 +60,26 @@ export const state = reactive({
   trail: [] as Vec2Model[],
   undoCount: 0,
   redoCount: 0,
+
+  /** 演示模式：纯会话态，不写文档；切标签自动退出 */
+  presentation: {
+    active: false,
+    locked: true,
+    fontScale: 1.6,
+  },
+  /** 实验数据表：随文档保存 */
+  labRows: [] as LabRow[],
+  labGroup: '第 1 组',
+  /** 时间轴讲解节点：随文档保存 */
+  annotations: [] as StepAnnotation[],
+  /** 到达讲解点时展示的卡片；null = 没有暂停 */
+  stepCard: null as StepAnnotation | null,
+  /** A/B 参数对照配置：随文档保存 */
+  compare: null as CompareConfig | null,
+  /** 数据抽屉是否展开（会话态） */
+  labOpen: false,
+  /** 窄屏下的抽屉面板：组件库 / 属性面板 */
+  mobilePanel: 'none' as 'none' | 'palette' | 'inspector',
 });
 
 let baseline: Scene = clone(state.scene);
@@ -124,6 +144,142 @@ export function setDisplayFlag(
 }
 
 export const fixedStep = (): number => simulationScene?.world.fixedStep ?? state.scene.world.fixedStep;
+
+/* ---------------- 演示模式（会话态） ---------------- */
+
+export function enterPresentation(): void {
+  state.presentation.active = true;
+  state.presentation.locked = true;
+  state.stepCard = null;
+  state.status = '演示模式 · 编辑已锁定';
+  bumpRender();
+}
+
+export function exitPresentation(): void {
+  state.presentation.active = false;
+  state.stepCard = null;
+  state.status = '就绪';
+  bumpRender();
+}
+
+export function togglePresentation(): void {
+  if (state.presentation.active) exitPresentation();
+  else enterPresentation();
+}
+
+export function setPresentationLocked(locked: boolean): void {
+  state.presentation.locked = locked;
+  state.status = locked ? '演示模式 · 编辑已锁定' : '演示模式 · 编辑已解锁';
+}
+
+/* ---------------- 实验数据表 ---------------- */
+
+/** 记录当前帧；没有选中物体时取第一个刚体 */
+export function recordLabRow(): LabRow | null {
+  const body = selectedBody() ?? Object.values(state.frame?.bodies ?? {})[0] ?? null;
+  if (!body) {
+    state.status = '当前没有可记录的物体';
+    return null;
+  }
+  const g = state.frame?.gravity ?? state.scene.world.gravity;
+  const v = vlen(body.velocity);
+  const row: LabRow = {
+    id: uid('lab'),
+    group: state.labGroup || '第 1 组',
+    t: state.time,
+    bodyId: body.id,
+    bodyName: body.name,
+    v,
+    a: vlen(body.acceleration),
+    x: body.position.x,
+    y: body.position.y,
+    e: 0.5 * body.mass * v * v + body.mass * g * body.position.y,
+    px: body.mass * body.velocity.x,
+    py: body.mass * body.velocity.y,
+    netF: body.netMagnitude,
+    note: '',
+  };
+  state.labRows.push(row);
+  markDirty('edit');
+  state.status = `已记录第 ${state.labRows.length} 组数据（t=${row.t.toFixed(3)} s）`;
+  return row;
+}
+
+export function removeLabRow(id: string): void {
+  const i = state.labRows.findIndex((r) => r.id === id);
+  if (i < 0) return;
+  state.labRows.splice(i, 1);
+  markDirty('edit');
+}
+
+export function clearLabRows(): void {
+  if (!state.labRows.length) return;
+  state.labRows = [];
+  markDirty('edit');
+  state.status = '已清空数据表';
+}
+
+export function setLabGroup(name: string): void {
+  const clean = name.trim().slice(0, 40) || '第 1 组';
+  if (clean === state.labGroup) return;
+  state.labGroup = clean;
+  markDirty('edit');
+}
+
+export function updateLabNote(id: string, note: string): void {
+  const row = state.labRows.find((r) => r.id === id);
+  if (!row || row.note === note) return;
+  row.note = note.slice(0, 200);
+  markDirty('edit');
+}
+
+/* ---------------- 时间轴讲解节点 ---------------- */
+
+export function addAnnotation(t = state.time): StepAnnotation {
+  const item: StepAnnotation = {
+    id: uid('step'),
+    t: Math.max(0, Number(t.toFixed(3))),
+    title: `讲解点 ${state.annotations.length + 1}`,
+    text: '',
+    pause: true,
+    camera: { zoom: state.viewport.zoom, px: state.viewport.px, py: state.viewport.py },
+  };
+  state.annotations.push(item);
+  state.annotations.sort((a, b) => a.t - b.t);
+  markDirty('edit');
+  state.status = `已在 ${item.t.toFixed(2)} s 添加讲解点`;
+  return item;
+}
+
+export function updateAnnotation(id: string, patch: Partial<StepAnnotation>): void {
+  const item = state.annotations.find((a) => a.id === id);
+  if (!item) return;
+  Object.assign(item, patch);
+  if (typeof patch.t === 'number') item.t = Math.max(0, patch.t);
+  state.annotations.sort((a, b) => a.t - b.t);
+  markDirty('edit');
+}
+
+export function removeAnnotation(id: string): void {
+  const i = state.annotations.findIndex((a) => a.id === id);
+  if (i < 0) return;
+  state.annotations.splice(i, 1);
+  if (state.stepCard?.id === id) state.stepCard = null;
+  markDirty('edit');
+}
+
+/** 讲解卡片关闭后继续播放；不要把当前时间再次触发 */
+export function dismissStepCard(): void {
+  state.stepCard = null;
+  bumpRender();
+}
+
+/* ---------------- A/B 参数对照 ---------------- */
+
+export function setCompare(config: CompareConfig | null): void {
+  state.compare = config;
+  markDirty('edit');
+}
 
 /* ---------------- 历史记录（快照式） ---------------- */
 
@@ -363,6 +519,93 @@ export function selectVertex(index: number | null): void {
   bumpRender();
 }
 
+/* ---------------- 对象管理：锁定 / 隐藏 / 对齐 ---------------- */
+
+export function toggleEntityLock(id: string): void {
+  const e = state.scene.entities.find((x) => x.id === id);
+  if (!e) return;
+  e.locked = !e.locked;
+  markDirty('edit');
+  bumpRender();
+}
+
+export function toggleEntityHidden(id: string): void {
+  const e = state.scene.entities.find((x) => x.id === id);
+  if (!e) return;
+  e.hidden = !e.hidden;
+  if (e.hidden && state.selectedIds.includes(id)) {
+    state.selectedIds = state.selectedIds.filter((x) => x !== id);
+    if (state.selectedId === id) state.selectedId = state.selectedIds[0] ?? null;
+  }
+  markDirty('edit');
+  bumpRender();
+}
+
+export function renameEntity(id: string, name: string): void {
+  const e = state.scene.entities.find((x) => x.id === id);
+  const clean = name.trim().slice(0, 40);
+  if (!e || !clean || e.name === clean) return;
+  withHistory(() => {
+    e.name = clean;
+  });
+  touch();
+  bumpRender();
+}
+
+const movableSelection = (): Entity[] =>
+  state.scene.entities.filter((e) => state.selectedIds.includes(e.id) && !e.locked && !e.hidden);
+
+export function alignSelected(mode: 'left' | 'right' | 'top' | 'bottom' | 'centerX' | 'centerY'): void {
+  const list = movableSelection();
+  if (list.length < 2 || frozenEditBlocked()) return;
+  const boxes = list.map((e) => ({ e, b: entityBounds(e) }));
+  const left = Math.min(...boxes.map((x) => x.b.minX));
+  const right = Math.max(...boxes.map((x) => x.b.maxX));
+  const top = Math.max(...boxes.map((x) => x.b.maxY));
+  const bottom = Math.min(...boxes.map((x) => x.b.minY));
+  const cx = (left + right) / 2;
+  const cy = (top + bottom) / 2;
+  withHistory(() => {
+    for (const { e, b } of boxes) {
+      let dx = 0;
+      let dy = 0;
+      if (mode === 'left') dx = left - b.minX;
+      else if (mode === 'right') dx = right - b.maxX;
+      else if (mode === 'top') dy = top - b.maxY;
+      else if (mode === 'bottom') dy = bottom - b.minY;
+      else if (mode === 'centerX') dx = cx - (b.minX + b.maxX) / 2;
+      else dy = cy - (b.minY + b.maxY) / 2;
+      if (dx || dy) moveEntityBy(e, dx, dy);
+    }
+  });
+  touch();
+  bumpRender();
+}
+
+export function distributeSelected(axis: 'x' | 'y'): void {
+  const list = movableSelection();
+  if (list.length < 3 || frozenEditBlocked()) return;
+  const items = list
+    .map((e) => {
+      const b = entityBounds(e);
+      return { e, c: axis === 'x' ? (b.minX + b.maxX) / 2 : (b.minY + b.maxY) / 2 };
+    })
+    .sort((a, b) => a.c - b.c);
+  const first = items[0].c;
+  const last = items[items.length - 1].c;
+  const gap = (last - first) / (items.length - 1);
+  withHistory(() => {
+    items.forEach((item, i) => {
+      if (i === 0 || i === items.length - 1) return;
+      const target = first + gap * i;
+      const delta = target - item.c;
+      if (Math.abs(delta) > 1e-9) moveEntityBy(item.e, axis === 'x' ? delta : 0, axis === 'y' ? delta : 0);
+    });
+  });
+  touch();
+  bumpRender();
+}
+
 /* ---------------- 坐标系（标注实体，不进物理世界） ---------------- */
 
 /** 懒初始化：旧场景没有 coordinateSystems 字段时按需补空数组 */
@@ -528,6 +771,8 @@ export function rebuild(): void {
   state.trail = [];
   state.snapHint = null;
   state.fbd.selectedForceId = null;
+  state.stepCard = null;
+  lastStepTriggered = null;
   publishFrame(timeline.last());
 }
 
@@ -589,6 +834,8 @@ export function play(): void {
   if (!engine.active || !timeline.length) rebuild();
   const target = state.frame?.index ?? engineIndex;
   if (target !== engineIndex) restoreTo(target);
+  lastStepTriggered = null;
+  state.stepCard = null;
   state.running = true;
   state.scrubbing = false;
   state.status = '运行中';
@@ -727,11 +974,49 @@ function pushTrail(): void {
   if (state.trail.length > 600) state.trail.shift();
 }
 
+let lastStepTriggered: string | null = null;
+
+/** 播放过程中跨过讲解点：回到精确时刻并暂停，保证卡片与画面同一帧 */
+function maybePauseAtAnnotation(from: number, to: number): void {
+  if (!state.annotations.length || to <= from) return;
+  const hit = state.annotations.find(
+    (a) => a.pause && a.id !== lastStepTriggered && a.t > from + 1e-9 && a.t <= to + 1e-9
+  );
+  if (!hit) return;
+  lastStepTriggered = hit.id;
+  state.running = false;
+  seekToTime(hit.t, true);
+  state.stepCard = hit;
+  state.status = `讲解点：${hit.title}`;
+  bumpRender();
+}
+
+export function gotoAnnotation(id: string): void {
+  const a = state.annotations.find((x) => x.id === id);
+  if (!a) return;
+  lastStepTriggered = a.id;
+  seekToTime(a.t, true);
+  state.stepCard = a;
+  bumpRender();
+}
+
+export function stepAnnotation(dir: -1 | 1): void {
+  const list = [...state.annotations].sort((a, b) => a.t - b.t);
+  if (!list.length) return;
+  const current = state.time;
+  const next =
+    dir > 0
+      ? list.find((a) => a.t > current + 1e-6) ?? null
+      : [...list].reverse().find((a) => a.t < current - 1e-6) ?? null;
+  if (next) gotoAnnotation(next.id);
+}
+
 export function tick(dtSeconds: number): void {
   if (restoring || !state.running) return;
   if (!engine.active || !timeline.length) rebuild();
   const current = state.frame?.index ?? engineIndex;
   if (current !== engineIndex) restoreTo(current);
+  const fromTime = state.time;
 
   const step = fixedStep();
   let acc = dtSeconds * state.speed;
@@ -764,6 +1049,8 @@ export function tick(dtSeconds: number): void {
       : lastFrame
   );
   pushTrail();
+
+  maybePauseAtAnnotation(fromTime, state.time);
 
   if (engine.outOfBounds) {
     state.running = false;
@@ -827,7 +1114,14 @@ export function removeSelected(): void {
     return;
   }
   if (!state.selectedId) return;
-  const ids = state.selectedIds.length ? state.selectedIds : [state.selectedId];
+  const ids = (state.selectedIds.length ? state.selectedIds : [state.selectedId]).filter((id) => {
+    const e = state.scene.entities.find((x) => x.id === id);
+    return !!e && !e.locked;
+  });
+  if (!ids.length) {
+    state.status = '选中的对象已锁定，解锁后才能删除';
+    return;
+  }
   withHistory(() => {
     // 从后往前 splice，保持 entities 数组对象不变（工作区/画布都持有它）
     for (let i = state.scene.entities.length - 1; i >= 0; i -= 1) {
@@ -846,6 +1140,7 @@ export function deleteSelectedVertex(): boolean {
   const entity = selectedEntity();
   const index = state.selectedVertex;
   if (!entity || entity.type !== 'track' || !entity.points || index === null) return false;
+  if (entity.locked) return false;
   if (entity.points.length <= 2) return false;
   withHistory(() => {
     entity.points!.splice(index, 1);
@@ -902,6 +1197,10 @@ export function nudgeSelected(dx: number, dy: number): void {
   }
   const entity = selectedEntity();
   if (!entity) return;
+  if (entity.locked) {
+    state.status = `「${entity.name}」已锁定，解锁后才能移动`;
+    return;
+  }
   const index = state.selectedVertex;
   withHistory(() => {
     if (entity.type === 'track' && entity.points && index !== null) {
@@ -912,7 +1211,7 @@ export function nudgeSelected(dx: number, dy: number): void {
     // 多选整体微移：逐个走同一个 moveEntityBy，避免各自吸附导致相对错位
     if (index === null && state.selectedIds.length > 1) {
       for (const e of state.scene.entities) {
-        if (state.selectedIds.includes(e.id)) shiftEntity(e, dx, dy);
+        if (state.selectedIds.includes(e.id) && !e.locked) shiftEntity(e, dx, dy);
       }
       return;
     }
@@ -926,6 +1225,10 @@ export function updateParam(key: string, value: number | string | boolean): void
   if (frozenEditBlocked()) return;
   const entity = selectedEntity();
   if (!entity) return;
+  if (entity.locked) {
+    state.status = `「${entity.name}」已锁定，解锁后才能改参数`;
+    return;
+  }
   const next = typeof value === 'number' ? clampParam(entity.type, key, value) : value;
   if (entity.params[key] === next) return;
   withHistory(() => {
@@ -952,7 +1255,7 @@ export function updateEntityParam(id: string, key: string, value: number | strin
 export function updateTransform(key: 'x' | 'y' | 'rotation', value: number): void {
   if (frozenEditBlocked()) return;
   const entity = selectedEntity();
-  if (!entity || entity[key] === value) return;
+  if (!entity || entity.locked || entity[key] === value) return;
   withHistory(() => {
     entity[key] = value;
   });
@@ -1001,7 +1304,7 @@ export function setLinkEndBinding(which: 'a' | 'b', value: string): void {
 export function setParamLive(key: string, value: number | string | boolean): void {
   if (frozenEditBlocked()) return;
   const entity = selectedEntity();
-  if (!entity) return;
+  if (!entity || entity.locked) return;
   // 拖滑杆与敲数字框走同一个入口：越界值在这里被裁剪，界面不会出现两个互相矛盾的读数
   const next = typeof value === 'number' ? clampParam(entity.type, key, value) : value;
   if (entity.params[key] === next) return;
@@ -1088,6 +1391,10 @@ export function captureRuntime(): RuntimeSnapshot {
     coordTool: state.coordTool,
     coordDraft: state.coordDraft ? deepClone(state.coordDraft) : null,
     viewport: { zoom: state.viewport.zoom, px: state.viewport.px, py: state.viewport.py },
+    labRows: deepClone(state.labRows),
+    labGroup: state.labGroup,
+    annotations: deepClone(state.annotations),
+    compare: state.compare ? deepClone(state.compare) : null,
   };
 }
 
@@ -1154,6 +1461,12 @@ async function applyRuntime(rt: RuntimeSnapshot): Promise<void> {
     state.snapHint = null;
     state.fbd.selectedForceId = null;
     state.trail = deepClone(rt.trail);
+    state.labRows = deepClone(rt.labRows ?? []);
+    state.labGroup = rt.labGroup || '第 1 组';
+    state.annotations = deepClone(rt.annotations ?? []);
+    state.compare = rt.compare ? deepClone(rt.compare) : null;
+    state.stepCard = null;
+    state.presentation.active = false;
     state.running = false;
     state.scrubbing = false;
   });

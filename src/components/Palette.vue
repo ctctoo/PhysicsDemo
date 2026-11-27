@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { addEntity } from '../store';
+import Outliner from './Outliner.vue';
 import { workspace } from '../workspace/WorkspaceManager';
 import { CATEGORIES, itemsOf, type CatalogItem, type ComponentCategory } from '../component-catalog';
 
@@ -65,6 +66,7 @@ function add(item: CatalogItem): void {
         </div>
       </section>
     </div>
+    <Outliner />
     <div class="hint">点击组件加入画布<br />在画布中拖动可移动位置</div>
   </aside>
 </template>

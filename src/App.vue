@@ -1,20 +1,29 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import TopBar from './components/TopBar.vue';
+import PresentationBar from './components/PresentationBar.vue';
+import PlayerBar from './components/PlayerBar.vue';
 import DocumentTabBar from './components/DocumentTabBar.vue';
 import Palette from './components/Palette.vue';
 import StageCanvas from './components/StageCanvas.vue';
 import Inspector from './components/Inspector.vue';
 import TimelineBar from './components/TimelineBar.vue';
+import LabDrawer from './components/LabDrawer.vue';
 import HelpOverlay from './components/HelpOverlay.vue';
 import { isHandled, isInteractiveTarget, isTypingTarget } from './keyboard';
+import { annotation, clearAnnotations } from './annotation';
 import { startLoop } from './loop';
 import { workspace } from './workspace/WorkspaceManager';
+import { onDesktopMenu, onDesktopOpenFile } from './platform/desktop';
+import { isPlayerMode } from './player';
 import {
   bumpRender,
   cancelCoordDraft,
   copySelected,
   deleteSelectedVertex,
+  dismissStepCard,
+  enterPresentation,
+  exitPresentation,
   fixedStep,
   groupSelected,
   nudgeSelected,
@@ -70,7 +79,12 @@ function onKey(ev: KeyboardEvent) {
   if (mod && key === 's') {
     ev.preventDefault();
     if (ev.shiftKey) void workspace.saveAll();
-    else void workspace.saveCurrent();
+    else void workspace.saveEverywhere();
+    return;
+  }
+  if (mod && key === 'o') {
+    ev.preventDefault();
+    void workspace.openFileDialog();
     return;
   }
 
@@ -89,6 +103,33 @@ function onKey(ev: KeyboardEvent) {
     ev.preventDefault();
     helpOpen.value = true;
     return;
+  }
+
+  /**
+   * 演示模式：只放行播放、单步、受力与退出；编辑类命令全部拦下。
+   * 这样老师误触 R / Delete / Ctrl+Z 也不会改坏正在讲的实验。
+   */
+  if (state.presentation.active) {
+    if (ev.key === 'Escape' || key === 'p') {
+      ev.preventDefault();
+      if (annotation.strokes.length && !window.confirm('退出演示会清除批注，继续？')) return;
+      clearAnnotations();
+      exitPresentation();
+      return;
+    }
+    const allowed = ev.code === 'Space' || key === 'f' || ev.key === '.' || ev.key === ',';
+    if (state.presentation.locked && !allowed) {
+      ev.preventDefault();
+      return;
+    }
+  }
+
+  if (isPlayerMode) {
+    const allowed = ev.code === 'Space' || key === 'f' || ev.key === '.' || ev.key === ',';
+    if (!allowed) {
+      ev.preventDefault();
+      return;
+    }
   }
 
   if (mod && key === 'z') {
@@ -121,6 +162,12 @@ function onKey(ev: KeyboardEvent) {
     ev.preventDefault();
     if (ev.shiftKey) ungroupSelected();
     else groupSelected();
+    return;
+  }
+
+  if (key === 'p') {
+    ev.preventDefault();
+    enterPresentation();
     return;
   }
 
@@ -269,51 +316,110 @@ watch(
   }
 );
 
+function onDesktopAction(action: string): void {
+  if (action === 'open' || action === 'import') void workspace.openFileDialog();
+  else if (action === 'save') void workspace.saveEverywhere();
+  else if (action === 'save-as') void workspace.saveAsFile();
+  else if (action === 'export') void workspace.exportCurrent();
+  else if (action === 'help') helpOpen.value = true;
+}
+
+function onDragOver(ev: DragEvent): void {
+  if (ev.dataTransfer?.types.includes('Files')) ev.preventDefault();
+}
+
+function onDrop(ev: DragEvent): void {
+  const file = ev.dataTransfer?.files?.[0];
+  if (!file) return;
+  ev.preventDefault();
+  void file.text().then((text) => workspace.openFromText(text, ''));
+}
+
+let offMenu: (() => void) | null = null;
+let offDesktopOpen: (() => void) | null = null;
+
 onMounted(() => {
   stopLoop = startLoop(frame);
   window.addEventListener('keydown', onKey);
   document.addEventListener('visibilitychange', onVisibility);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('pagehide', onPageHide);
-  installDesktopHooks();
-  void workspace.init();
+  window.addEventListener('dragover', onDragOver);
+  window.addEventListener('drop', onDrop);
+  offMenu = onDesktopMenu(onDesktopAction);
+  offDesktopOpen = onDesktopOpenFile((file) => void workspace.openFromText(file.text, file.path));
+  // iPad / 浏览器清缓存前先申请持久化存储；被拒绝也不阻塞
+  void navigator.storage?.persist?.().catch(() => {});
+  if (!isPlayerMode) {
+    installDesktopHooks();
+    void workspace.init();
+  }
 });
 
 onBeforeUnmount(() => {
   stopLoop?.();
+  offMenu?.();
+  offDesktopOpen?.();
   window.removeEventListener('keydown', onKey);
   document.removeEventListener('visibilitychange', onVisibility);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('pagehide', onPageHide);
+  window.removeEventListener('dragover', onDragOver);
+  window.removeEventListener('drop', onDrop);
   removeDesktopHooks();
   if (toastTimer !== null) clearTimeout(toastTimer);
 });
 </script>
 
 <template>
-  <div class="app">
-    <TopBar @help="helpOpen = true" />
-    <DocumentTabBar />
+  <div class="app" :class="{ presenting: state.presentation.active, player: isPlayerMode }">
+    <PlayerBar v-if="isPlayerMode" />
+    <PresentationBar v-else-if="state.presentation.active" />
+    <TopBar v-else @help="helpOpen = true" />
+    <DocumentTabBar v-if="!isPlayerMode && !state.presentation.active" />
     <div v-if="view.recoveryTitle" class="recovery">
       <span>检测到上次未正常退出，可从最近一次有效检查点恢复「{{ view.recoveryTitle }}」。</span>
       <button class="btn" @click="workspace.recover()">恢复检查点</button>
       <button class="btn" @click="workspace.dismissRecovery()">忽略</button>
     </div>
-    <div class="app-body">
-      <Palette />
+    <div
+      class="app-body"
+      :class="{
+        presenting: state.presentation.active,
+        'show-palette': state.mobilePanel === 'palette',
+        'show-inspector': state.mobilePanel === 'inspector',
+      }"
+    >
+      <Palette v-if="!isPlayerMode && !state.presentation.active" />
       <StageCanvas />
-      <Inspector />
+      <Inspector v-if="!isPlayerMode && !state.presentation.active" />
     </div>
+    <LabDrawer v-if="state.labOpen && !state.presentation.active && !isPlayerMode" />
     <TimelineBar />
+    <div v-if="state.stepCard" class="step-card" role="dialog" aria-label="讲解点">
+      <div class="sc-top">
+        <span class="sc-badge">讲解点 · {{ state.stepCard.t.toFixed(2) }} s</span>
+        <button class="sc-close" aria-label="关闭讲解点" @click="state.stepCard = null">×</button>
+      </div>
+      <h3>{{ state.stepCard.title }}</h3>
+      <p v-if="state.stepCard.text">{{ state.stepCard.text }}</p>
+      <div class="sc-actions">
+        <button class="sc-btn primary" @click="dismissStepCard(); play()">继续播放</button>
+        <button class="sc-btn" @click="state.stepCard = null">留在当前帧</button>
+      </div>
+    </div>
     <div v-if="toast" :key="toastSeq" class="toast" role="status" aria-live="polite">{{ toast }}</div>
     <HelpOverlay v-if="helpOpen" @close="helpOpen = false" />
   </div>
 </template>
 
 <style scoped>
+.app-body.presenting {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .recovery {
-  flex: none;
-  display: flex;
+  flex: none;  display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px 14px;
@@ -327,9 +433,82 @@ onBeforeUnmount(() => {
   flex: 1;
 }
 
-.toast {
+.step-card {
   position: fixed;
-  bottom: 58px;
+  right: 22px;
+  bottom: 70px;
+  width: min(380px, 88vw);
+  z-index: 70;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #e4e1d8;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.18);
+}
+
+.sc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.sc-badge {
+  font-size: 11px;
+  color: #b45309;
+  background: #fef3c7;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.sc-close {
+  border: none;
+  background: transparent;
+  color: #94918a;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.step-card h3 {
+  margin: 4px 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+  color: #2c2c2a;
+}
+
+.step-card p {
+  margin: 0 0 12px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #5f5e5a;
+  white-space: pre-wrap;
+}
+
+.sc-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.sc-btn {
+  height: 30px;
+  padding: 0 12px;
+  border: 0.5px solid #d3d1c7;
+  border-radius: 7px;
+  background: #fff;
+  color: #5f5e5a;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sc-btn.primary {
+  background: #185fa5;
+  border-color: #185fa5;
+  color: #fff;
+}
+
+.toast {
+  position: fixed;  bottom: 58px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 80;

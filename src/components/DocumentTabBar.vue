@@ -5,7 +5,7 @@ import NewDocumentMenu from './NewDocumentMenu.vue';
 import SaveStatus from './SaveStatus.vue';
 import { isTypingTarget } from '../keyboard';
 import { workspace } from '../workspace/WorkspaceManager';
-import { safeFileName } from '../document/DocumentSerializer';
+import { revealFile } from '../platform/desktop';
 
 const view = workspace.view;
 const ctxId = computed(() => view.contextMenu?.tabId ?? '');
@@ -63,15 +63,14 @@ async function saveTab(id: string): Promise<void> {
 
 async function locateFile(id: string): Promise<void> {
   view.contextMenu = null;
-  const doc = workspace.documentOf(id);
-  const name = doc ? safeFileName(doc.title) : '未知文件';
-  const info = `${name} · 文档 ID ${id} · 浏览器运行时存储于 IndexedDB（physicsdemo-workspace）`;
-  view.notice = info;
-  try {
-    await navigator.clipboard?.writeText(info);
-  } catch {
-    /* 剪贴板不可用时仍显示提示 */
+  const path = workspace.filePathOf(id);
+  if (!path) {
+    const doc = workspace.documentOf(id);
+    view.notice = `「${doc?.title ?? '该实验'}」保存在本地工作区，尚未绑定磁盘文件；可在「文件 → 另存为文件」导出后再定位。`;
+    return;
   }
+  const ok = await revealFile(path);
+  if (!ok) view.notice = `无法在文件管理器中定位：${path}`;
 }
 
 function onDrop(index: number): void {
@@ -171,7 +170,7 @@ function onTabsKey(ev: KeyboardEvent): void {
       <div class="ctx-sep"></div>
       <button role="menuitem" @click="workspace.closeTab(ctxId); view.contextMenu = null">关闭当前标签</button>
       <button role="menuitem" @click="workspace.closeOthers(ctxId); view.contextMenu = null">关闭其他标签</button>
-      <div class="ctx-tip">关闭标签不会删除磁盘上的实验文件</div>
+      <div class="ctx-tip">关闭标签不会删除实验，可在「文件 → 最近打开」找回</div>
     </div>
   </div>
 </template>
